@@ -18,7 +18,9 @@
 //   файла выкладывается версия, которая удаляет себя (см. DEPLOY.md), —
 //   браузер перепроверяет sw.js при каждом открытии.
 
-const CACHE = 'miet-shell-v1';
+// v2 (01.11.2026): копия v1 могла держать сразу несколько версий bundle.js
+// и при медленной сети отдавать самую старую — смена имени её стирает.
+const CACHE = 'miet-shell-v2';
 // Сколько ждать сеть, прежде чем открыть копию. Обрыв приходит сразу,
 // а вот «молчание» может тянуться десятки секунд.
 const WAIT = 6000;
@@ -89,6 +91,31 @@ function withTimeout(promise, ms) {
   });
 }
 
+// Файл с меткой выкладки (?v=…) по этой метке никогда не меняется: метка —
+// отпечаток содержимого. Поэтому точное совпадение в копии отдаётся
+// сразу, без сети, а чужую версию того же файла вместо него не отдаём —
+// иначе свежая страница получает старый код. Так и было до 01.11.2026:
+// bundle.js (полмегабайта) не успевал за 6 с на мобильной сети, копия
+// искала его «без метки» и находила самую старую версию — у владельца
+// в админке пропал раздел ОРИОКС, хотя данные были свежими.
+function versioned(request) {
+  return new URL(request.url).searchParams.has('v');
+}
+
+async function remember(request, response) {
+  const cache = await caches.open(CACHE);
+  if (versioned(request)) {
+    // Старые версии того же файла убираем: запасной вариант при обрыве
+    // должен быть последним известным, а не первым попавшимся.
+    const path = new URL(request.url).pathname;
+    for (const key of await cache.keys()) {
+      const u = new URL(key.url);
+      if (u.pathname === path && key.url !== request.url) await cache.delete(key);
+    }
+  }
+  await cache.put(request, response);
+}
+
 async function fromCopy(request) {
   const cache = await caches.open(CACHE);
   const hit = await cache.match(request) || await cache.match(request, { ignoreSearch: true });
@@ -102,22 +129,42 @@ async function fromCopy(request) {
   return undefined;
 }
 
+function keep(request, response) {
+  // Кладём только удачное (и «непрозрачный» ответ скрипта Telegram).
+  if (response && (response.ok || response.type === 'opaque')) {
+    remember(request, response.clone()).catch(() => {});
+  }
+  return response;
+}
+
 self.addEventListener('fetch', event => {
   const request = event.request;
   if (!mine(request)) return;
   event.respondWith((async () => {
-    try {
-      const fresh = await withTimeout(fetch(request), WAIT);
-      // Кладём только удачное (и «непрозрачный» ответ скрипта Telegram).
-      if (fresh && (fresh.ok || fresh.type === 'opaque')) {
-        const copy = fresh.clone();
-        caches.open(CACHE).then(c => c.put(request, copy)).catch(() => {});
+    if (versioned(request)) {
+      const exact = await (await caches.open(CACHE)).match(request);
+      if (exact) return exact;
+      // Нужной версии нет — ждём сеть сколько потребуется: старый код к
+      // свежей странице хуже, чем лишние секунды загрузки. Копия — только
+      // при настоящем обрыве.
+      try {
+        return keep(request, await fetch(request));
+      } catch (err) {
+        const saved = await fromCopy(request);
+        if (saved) return saved;
+        throw err;
       }
-      return fresh;
+    }
+    const net = fetch(request).then(r => keep(request, r));
+    try {
+      return await withTimeout(net, WAIT);
     } catch (err) {
+      // Сеть не успела — отдаём копию, но запрос не бросаем: когда ответ
+      // всё же придёт, он обновит копию, и следующее открытие будет свежим.
+      net.catch(() => {});
       const saved = await fromCopy(request);
       if (saved) return saved;
-      throw err;
+      return net;
     }
   })());
 });
