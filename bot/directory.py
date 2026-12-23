@@ -23,7 +23,7 @@ import threading
 import time
 
 from . import schedule_api as api
-from .db import conn
+from .db import conn, reader
 
 log = logging.getLogger("miet.directory")
 
@@ -48,6 +48,28 @@ RETRY = 60 * 60
 # пустой индекс выглядит одинаково в обоих случаях.
 state = {"running": False, "done": 0, "total": 0, "failed": 0,
          "started_at": None, "error": ""}
+
+
+# Готовые ответы. Справочник меняется раз в сутки, а спрашивают его
+# одинаково: на перемене вся группа смотрит одну и ту же пару.
+_ready: dict = {}
+_edition = 0
+
+
+def changed() -> None:
+    """Таблица пересобрана — прежние ответы больше не годятся."""
+    global _edition
+    _edition += 1
+    _ready.clear()
+
+
+def _once(key: tuple, make):
+    # Издание входит в ключ: ответ, начатый до пересборки и законченный
+    # после, иначе остался бы в памяти на сутки.
+    key = (_edition, *key)
+    if key not in _ready:
+        _ready[key] = make()
+    return _ready[key]
 
 
 def _norm(s: str) -> str:
@@ -112,6 +134,7 @@ def rebuild() -> int:
         raw.execute("""INSERT INTO index_meta (key, value) VALUES ('semestr', ?)
                        ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
                     (semestr,))
+    changed()
     log.info("справочник собран: %d записей, групп %d, недоступно %d",
              len(rows), len(groups), failed)
     state.update(running=False, error="")
@@ -120,7 +143,8 @@ def rebuild() -> int:
 
 def meta() -> dict:
     rows = dict(conn().execute("SELECT key, value FROM index_meta"))
-    total = conn().execute("SELECT COUNT(*) FROM lessons_index").fetchone()[0]
+    total = _once(("total",), lambda: reader().execute(
+        "SELECT COUNT(*) FROM lessons_index").fetchone()[0])
     return {"built_at": rows.get("built_at"), "semestr": rows.get("semestr"),
             "lessons": total, "progress": dict(state)}
 
@@ -137,7 +161,13 @@ PLACEHOLDER = "Преподаватель%"
 
 def teachers(q: str = "", limit: int = 40) -> list:
     """Преподаватели с числом пар. Пустой запрос — самые загруженные."""
-    c = conn()
+    if not q:
+        return _once(("teachers", limit), lambda: _teachers("", limit))
+    return _teachers(q, limit)
+
+
+def _teachers(q: str, limit: int) -> list:
+    c = reader()
     if q:
         rows = c.execute(
             """SELECT teacher, COUNT(*) n, COUNT(DISTINCT group_name) g
@@ -181,7 +211,7 @@ FIELDS = ("teacher, room, subject, kind, group_name, day, week, pair, "
 
 
 def teacher_schedule(name: str) -> dict:
-    rows = conn().execute(
+    rows = reader().execute(
         f"SELECT {FIELDS} FROM lessons_index WHERE teacher = ?", (name,))
     slots = _slots(rows)
     rooms = sorted({s["room"] for s in slots if s["room"]})
@@ -192,7 +222,7 @@ def teacher_schedule(name: str) -> dict:
 
 
 def rooms(q: str = "", limit: int = 60) -> list:
-    c = conn()
+    c = reader()
     where = "WHERE room <> ''" + (" AND lower_ru(room) LIKE ?" if q else "")
     args = ([f"%{q.lower()}%"] if q else []) + [max(1, min(limit, 200))]
     rows = c.execute(
@@ -202,7 +232,7 @@ def rooms(q: str = "", limit: int = 60) -> list:
 
 
 def room_schedule(name: str) -> dict:
-    rows = conn().execute(
+    rows = reader().execute(
         f"SELECT {FIELDS} FROM lessons_index WHERE room = ?", (name,))
     slots = _slots(rows)
     return {"name": name, "slots": slots,
@@ -211,7 +241,7 @@ def room_schedule(name: str) -> dict:
 
 def now_teaching(week: int, day: int, pair: int) -> list:
     """Кто и где ведёт в этот слот. Для вопроса «где он сейчас»."""
-    rows = conn().execute(
+    rows = reader().execute(
         f"""SELECT {FIELDS} FROM lessons_index
             WHERE week=? AND day=? AND pair=?""", (week, day, pair))
     return _slots(rows)
@@ -234,6 +264,12 @@ def room_key(name: str) -> str:
 
 
 def free_rooms(week: int, day: int, pair: int) -> dict:
+    """Свободные аудитории в слот — из памяти, если уже спрашивали."""
+    return _once(("free", week, day, pair),
+                 lambda: _free_rooms(week, day, pair))
+
+
+def _free_rooms(week: int, day: int, pair: int) -> dict:
     """
     Какие аудитории свободны в этот слот звонков.
 
@@ -252,7 +288,7 @@ def free_rooms(week: int, day: int, pair: int) -> dict:
     отвечает на вопрос «где сесть сейчас», но не на «успеем ли мы
     доделать»: а спрашивают обычно второе.
     """
-    c = conn()
+    c = reader()
     # Все написания сводятся к номеру: показываем номер, а занятость
     # считаем по нему же — иначе «1202 м» и «1202» живут порознь.
     known = {}
@@ -301,8 +337,21 @@ def free_rooms(week: int, day: int, pair: int) -> dict:
 
 # ─────────────────────────── фон ───────────────────────────
 
+def warm() -> None:
+    """Читает таблицу с диска заранее, чтобы первый человек не ждал."""
+    started = time.time()
+    reader().execute("SELECT SUM(LENGTH(subject)) FROM lessons_index")
+    teachers()
+    free_rooms(0, 1, 1)
+    log.info("справочник прогрет за %.1f с", time.time() - started)
+
+
 def run_in_background() -> threading.Thread:
     def loop():
+        try:
+            warm()
+        except Exception:
+            log.exception("справочник не прогрелся")
         time.sleep(DELAY)
         while True:
             wait = EVERY

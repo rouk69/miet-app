@@ -113,7 +113,7 @@ def card(group: str, uid: int, custom: bool = True,
     line = " · ".join(facts)
 
     rich_html = (f'<h3>{head}</h3><p><i>{render.esc(group)} · {line}</i></p>'
-                 + f'<table bordered compact>'
+                 + '<table bordered compact>'
                  + rich.lesson_rows(slots, None, custom)
                  + '</table>'
                  + buttons(group, webapp_url))

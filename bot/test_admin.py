@@ -411,6 +411,29 @@ check("нечисловое имя остаётся собой",
 # кабинетов МИЭТ нигде нет, и всё, что известно, — где хоть раз стоит
 # пара. В фикстуре это 3105 и 3118.
 free = directory.free_rooms(0, 1, 1)
+
+# Справочник читает десятки тысяч строк с медленного диска. Пока он это
+# делает, остальные запросы ждать не должны — и наоборот.
+import threading as _thr                                           # noqa: E402
+_got = []
+with db.conn()._lock:
+    _t = _thr.Thread(target=lambda: _got.append(directory.free_rooms(1, 2, 3)),
+                     daemon=True)
+    _t.start()
+    _t.join(3)
+check("справочник не стоит в общей очереди к базе", len(_got) == 1)
+check("повторный вопрос — из памяти",
+      directory.free_rooms(1, 2, 3) is directory.free_rooms(1, 2, 3))
+_old = directory.free_rooms(1, 2, 3)
+directory.changed()
+check("после пересборки ответ считается заново",
+      directory.free_rooms(1, 2, 3) is not _old)
+try:
+    db.reader().execute("DELETE FROM lessons_index")
+    _ro = False
+except Exception:                                                  # noqa: BLE001
+    _ro = True
+check("через читающее соединение ничего не записать", _ro)
 check("занятая аудитория из свободных убрана",
       all(r["name"] != "3105" for r in free["free"]), free)
 check("свободная — на месте",

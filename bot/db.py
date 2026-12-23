@@ -471,7 +471,30 @@ class Shared:
             self._raw.close()
 
 
+class Reader(Shared):
+    """
+    Второе соединение — только читать справочник.
+
+    Его запросы проходят десятки тысяч строк, и на холодном сетевом диске
+    Amvera это секунды: «Свободные аудитории» отвечали 6,5 с, и всё это
+    время за общим замком стояли расписание, лента и вход. В режиме WAL
+    чтение записи не мешает, поэтому очередь у справочника своя. Кеш —
+    32 МБ вместо двух: таблица помещается целиком и второй раз с диска
+    не читается.
+    """
+
+    def __init__(self, path: str):
+        self._raw = sqlite3.connect(path, timeout=10, check_same_thread=False,
+                                    isolation_level=None)
+        self._lock = threading.RLock()
+        self._raw.execute("PRAGMA busy_timeout=5000")
+        self._raw.execute("PRAGMA cache_size=-32768")
+        self._raw.create_function("lower_ru", 1, _lower_ru, deterministic=True)
+        self._raw.execute("PRAGMA query_only=ON")
+
+
 _shared: Shared | None = None
+_reader: Reader | None = None
 _make_lock = threading.Lock()
 
 
@@ -485,13 +508,27 @@ def conn() -> Shared:
     return _shared
 
 
+def reader() -> Reader:
+    """Соединение для тяжёлого чтения. Писать через него нельзя."""
+    global _reader
+    if _reader is None:
+        conn()                                  # схема уже должна стоять
+        with _make_lock:
+            if _reader is None:
+                _reader = Reader(DB_PATH)
+    return _reader
+
+
 def reset_for_tests(path: str) -> None:
     """
     Переключает модуль на другую базу. Нужен только тестам: они не должны
     писать в живую users.db, иначе прогон испортит настоящую статистику.
     """
-    global DB_PATH, _shared
+    global DB_PATH, _shared, _reader
     DB_PATH = path
+    if _reader is not None:
+        _reader.close()
+        _reader = None
     if _shared is not None:
         _shared.close()
         _shared = None
