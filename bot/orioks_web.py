@@ -371,14 +371,19 @@ def _news_blocks(html: str, discipline: str) -> list:
         href = m.group(1).replace("&amp;", "&")
         date = re.search(r"Дата публикации:\s*([\d.]{8,10}(?:\s+[\d:]{4,5})?)",
                          block)
-        author = re.search(r"Автор:\s*(?:<[^>]*>\s*)*([^<]{2,60})", block)
 
-        # Выжимка — то, что между датой и подписью автора: сам текст
-        # объявления, каким его видно в списке.
+        # Текст — то, что между датой и подписью автора. Подпись ищем
+        # ПОСЛЕДНЮЮ: «Автор: Толстой» бывает и в самом задании, и по
+        # первой оно обрывалось бы на полуслове.
         body = block
         if date:
             body = body[date.end():]
-        body = re.split(r"Автор:|Комментариев:", body)[0]
+        author = None
+        for author in re.finditer(r"Автор:\s*(?:<[^>]*>\s*)*([^<]{2,60})", body):
+            pass
+        body = (body[:author.start()] if author
+                else body.split("Комментариев:")[0])
+        text = text_of(body)
 
         out.append({
             "id": _news_id(href),
@@ -386,7 +391,8 @@ def _news_blocks(html: str, discipline: str) -> list:
             "date": date.group(1).strip() if date else "",
             "title": _plain(m.group(2)) or "Объявление",
             "author": author.group(1).strip() if author else "",
-            "preview": text_of(body)[:400],
+            "preview": text[:400],      # карточке в приложении хватает
+            "text": text,               # а в личку уходит всё
             "discipline": discipline,
             "course": True,
         })
@@ -473,6 +479,8 @@ def news_item(cookie: str, href: str) -> dict:
     if not href.startswith("/") or ".." in href:
         raise WebError("Неверный адрес объявления")
     html = get_page(cookie, href)
+    if FIELD_PASSWORD in html:
+        raise SessionExpired("Сессия ОРИОКС кончилась")
 
     def after(label):
         m = re.search(label + r"\s*:?\s*(?:<[^>]*>\s*)*([^<]{2,140})", html)

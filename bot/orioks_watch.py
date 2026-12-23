@@ -175,36 +175,101 @@ def _link(href: str) -> str:
     return SITE + (href if href.startswith("/") else "/" + href)
 
 
-def message(items: list) -> str:
-    """
-    Одно сообщение обо всём новом.
+# Потолок Telegram — 4096 знаков после разбора разметки. Считаем вместе с
+# разметкой и с запасом: так длина заведомо не выйдет за предел.
+ROOM = 3900
 
-    Заголовок объявления бывает бессодержательным («Новость», «Внимание»),
-    поэтому выжимка идёт следом и своей строкой: по ней и понятно, что
-    именно задали.
+
+def _size(text: str) -> int:
+    """Длина, как её считает Telegram: эмодзи — за два знака."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _pieces(text: str, room: int) -> list:
+    """Режет текст на куски по строкам, а длинную строку — по словам."""
+    out, cur = [], ""
+    for line in text.split("\n"):
+        glue = "\n"
+        for word in line.split(" "):
+            while _size(esc(word)) > room:          # слово длиннее письма
+                step = room // 6                    # &quot; — шесть знаков
+                if cur:
+                    out.append(cur)
+                    cur = ""
+                out.append(word[:step])
+                word = word[step:]
+            joined = cur + glue + word if cur else word
+            if cur and _size(esc(joined)) > room:
+                out.append(cur)
+                joined = word
+            cur, glue = joined, " "
+    if cur:
+        out.append(cur)
+    return out
+
+
+CUT = ("…", "...")
+
+
+def fill_text(cookie: str, it: dict) -> None:
+    """
+    Добирает полный текст, если список его не дал.
+
+    Длинное ОРИОКС в списке обрывает многоточием, а у части объявлений
+    текста там нет вовсе. Открываем страницу ТОЛЬКО тогда: на сайте это
+    снимает с объявления пометку «непрочитано».
+    """
+    text = (it.get("text") or it.get("preview") or "").strip()
+    if text and not text.endswith(CUT):
+        return
+    try:
+        whole = orioks_web.news_item(cookie, it.get("href") or "")["text"]
+    except orioks_web.WebError as e:
+        log.info("объявление %s целиком не открылось: %s", it.get("id"), e)
+        return
+    if len(whole) > len(text):
+        it["text"] = whole
+
+
+def messages(items: list) -> list:
+    """
+    Всё новое — целиком, одним сообщением или несколькими.
+
+    Раньше текст резался до 220 знаков, и от большого задания доходило
+    только начало. Заголовок бывает бессодержательным («Новость»),
+    поэтому главное здесь — именно текст.
     """
     head = ("📌 <b>Новое задание в ОРИОКС</b>" if len(items) == 1
             else f"📌 <b>Новых объявлений: {len(items)}</b>")
-    parts = [head, ""]
+    out, cur = [], head
+
+    def add(block: str, glue: str = "\n") -> None:
+        nonlocal cur
+        if cur and _size(cur + glue + block) > ROOM:
+            out.append(cur)
+            cur = block
+        else:
+            cur = cur + glue + block if cur else block
+
     for it in items[:IN_MESSAGE]:
         subject = esc(it.get("discipline") or "ОРИОКС")
         title = esc(it.get("title") or "Объявление")
-        parts.append(f"<b>{subject}</b>")
-        parts.append(f'<a href="{esc(_link(it.get("href")))}">{title}</a>')
-        preview = (it.get("preview") or "").strip()
-        if preview:
-            short = preview if len(preview) <= 220 else preview[:217] + "…"
-            parts.append(f"<blockquote>{esc(short)}</blockquote>")
+        add(f"<b>{subject}</b>\n"
+            f'<a href="{esc(_link(it.get("href")))}">{title}</a>', "\n\n")
+        text = (it.get("text") or it.get("preview") or "").strip()
+        # Влезает рядом с заголовком — одним куском, иначе частями.
+        for piece in _pieces(text, ROOM - 400) if text else []:
+            add(f"<blockquote>{esc(piece)}</blockquote>")
         author = (it.get("author") or "").strip()
         when = (it.get("date") or "").strip()
         sign = " · ".join(x for x in (author, when) if x)
         if sign:
-            parts.append(f"<i>{esc(sign)}</i>")
-        parts.append("")
+            add(f"<i>{esc(sign)}</i>")
     if len(items) > IN_MESSAGE:
-        parts.append(f"<i>И ещё {len(items) - IN_MESSAGE} — "
-                     f"в приложении, раздел «Учёба».</i>")
-    return "\n".join(parts).strip()
+        add(f"<i>И ещё {len(items) - IN_MESSAGE} — "
+            f"в приложении, раздел «Учёба».</i>", "\n\n")
+    out.append(cur)
+    return out
 
 
 # ─────────────────────────── обход ───────────────────────────
@@ -266,7 +331,11 @@ def check_user(user_id: int, send: bool = True) -> list:
     # Запоминаем ДО отправки: не ушло сообщение — беда невелика, а вот
     # повторять его каждые полтора часа человек не простит.
     remember(user_id, [it.get("id") for it in fresh])
-    notify.to_user(user_id, message(fresh))
+    for it in fresh[:IN_MESSAGE]:
+        fill_text(cookie, it)
+    for part in messages(fresh):
+        if not notify.to_user(user_id, part):
+            break                      # начало не дошло — хвост ни к чему
     return fresh
 
 

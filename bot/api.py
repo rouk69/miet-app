@@ -407,7 +407,10 @@ def _orioks(path: str, method: str, body: dict, uid: int, me: dict):
             if item:
                 return 200, {"web": True,
                              "item": orioks_web.news_item(cookie, item)}
-            return 200, {"web": True, "news": orioks.announcements(uid)}
+            # Полный текст нужен сторожу; приложение берёт его по нажатию.
+            return 200, {"web": True, "news": [
+                {k: v for k, v in n.items() if k != "text"}
+                for n in orioks.announcements(uid)]}
         except orioks_web.SessionExpired:
             orioks.drop_cookie(uid)
             return 200, {"web": False, "news": [],
@@ -1076,10 +1079,11 @@ def _admin(path: str, method: str, query: dict, body: dict, uid: int, me: dict):
             # уже известно, и отправляем. Память при этом не трогаем —
             # иначе показ обернулся бы повтором настоящей рассылки.
             shown = orioks.announcements(me["id"])[:1]
-            body = orioks_watch.message(shown) if shown else ""
-            if body:
-                notify.to_user(me["id"], body)
-            return 200, {"demo": True, "sent": bool(body), "preview": body}
+            parts = orioks_watch.messages(shown) if shown else []
+            for part in parts:
+                notify.to_user(me["id"], part)
+            return 200, {"demo": True, "sent": bool(parts),
+                         "preview": "\n\n".join(parts)}
 
         send = bool(query.get("send"))
         known = len(orioks_watch.seen_ids(me["id"]))
@@ -1096,7 +1100,7 @@ def _admin(path: str, method: str, query: dict, body: dict, uid: int, me: dict):
             "fresh": [{"discipline": n.get("discipline"),
                        "title": n.get("title"),
                        "date": n.get("date")} for n in fresh],
-            "preview": orioks_watch.message(fresh) if fresh else "",
+            "preview": "\n\n".join(orioks_watch.messages(fresh)) if fresh else "",
         }
 
     if path == "/api/admin/day-preview" and method == "GET":

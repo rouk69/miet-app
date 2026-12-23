@@ -946,6 +946,17 @@ check("выжимка без подписи автора",
 check("закрытая дисциплина не роняет список",
       all(n["discipline"] == "Физика" for n in got), got)
 
+# Полный текст: и длинный, и со словом «Автор:» внутри самого задания.
+_long_task = "Автор: Толстой, прочитать. " + "Решить задачу номер сто. " * 60 + "КОНЕЦ"
+_pn, PAGE_NEWS = PAGE_NEWS, PAGE_NEWS.replace(
+    "Ищем модуль Лабораторный практикум.", _long_task)
+_full = orioks_web.course_news("c", {"dises": [{"id": 1, "name": "Физика"}]})[0]
+check("текст объявления собран целиком",
+      _full["text"] == _long_task and _full["author"] == "Королева Е.Н.",
+      (len(_full.get("text", "")), _full["author"]))
+check("выжимка для приложения осталась короткой", len(_full["preview"]) <= 400)
+PAGE_NEWS = _pn
+
 # Сортировка по дате, а не по строке: «09.09» не должно оказаться
 # старше «10.08» только потому, что девятка больше единицы.
 check("даты сравниваются по-человечески",
@@ -974,6 +985,13 @@ try:
 except orioks_web.WebError:
     outside = True
 check("чужой адрес не открыть", outside)
+orioks_web.get_page = lambda c, p, ajax=False: '<input name="LoginForm[password]">'
+try:
+    orioks_web.news_item("c", "/student/news/view?id=1")
+    expired = False
+except orioks_web.SessionExpired:
+    expired = True
+check("форма входа — не текст объявления", expired)
 
 orioks_web.get_page = _real_page
 
@@ -1015,6 +1033,21 @@ def fake_notify_page(cookie, limit=40):
 
 
 orioks_web.announcements = fake_notify_page
+
+
+# Страница самого объявления: её открывают, только если список обрезан.
+OPENED = []
+ITEM = {"text": "", "how": None}
+
+
+def fake_item(cookie, href):
+    OPENED.append(href)
+    if ITEM["how"] == "down":
+        raise orioks_web.WebError("ОРИОКС недоступен (TimeoutError)")
+    return {"text": ITEM["text"]}
+
+
+orioks_web.news_item = fake_item
 
 
 def news(num, title, discipline="Физика", preview="", author=""):
@@ -1081,6 +1114,53 @@ FEED["items"] = [news(i, f"Объявление {i}") for i in range(10, 15)] + 
 many = orioks_watch.check_user(42)
 check("все новые сосчитаны", len(many) == 5, len(many))
 check("в сообщении показаны не все", "И ещё 2" in SENT[-1][1], SENT[-1][1])
+
+# Большое задание приходит целиком, сколько бы сообщений ни заняло.
+def told_words():
+    import re as _re
+    return " ".join(_re.sub(r"<[^>]+>", " ", t) for _, t in SENT).split()
+
+
+_words = [f"слово{i}" for i in range(60)]
+SENT.clear(); OPENED.clear()
+FEED["items"] = [news(20, "Среднее", preview=" ".join(_words))] + FEED["items"]
+orioks_watch.check_user(42)
+check("задание больше 220 символов не обрезано",
+      len(SENT) == 1 and set(_words) <= set(told_words()) and "…" not in SENT[0][1], SENT)
+check("страницу зря не открываем", not OPENED, OPENED)
+
+_words = [f"<b>&{i}" for i in range(2500)]
+SENT.clear()
+FEED["items"] = [dict(news(21, "Огромное", author="Королева Е.Н."),
+                      text=" ".join(_words))] + FEED["items"]
+orioks_watch.check_user(42)
+import html as _html                                               # noqa: E402
+_plain = [_html.unescape(__import__("re").sub(r"</?(?:b|i|a|blockquote)\b[^>]*>", " ", t))
+          for _, t in SENT]
+check("огромное пришло частями и целиком",
+      len(SENT) > 1 and [w for w in " ".join(_plain).split() if w.startswith("<b>&")] == _words,
+      len(SENT))
+check("каждая часть влезает в Telegram", all(len(t) <= 4096 for t in _plain),
+      [len(t) for t in _plain])
+check("разметка в каждой части закрыта",
+      all(t.count("<blockquote>") == t.count("</blockquote>") for _, t in SENT))
+check("подпись — в последней части", "Королева" in SENT[-1][1])
+
+SENT.clear(); OPENED.clear()
+ITEM["text"] = "Начало задания и его самый конец"
+FEED["items"] = [news(22, "Обрезанное", preview="Начало задания и…")] + FEED["items"]
+orioks_watch.check_user(42)
+check("список обрезал ОРИОКС — берём со страницы объявления",
+      "самый конец" in SENT[0][1] and len(OPENED) == 1, (SENT, OPENED))
+SENT.clear(); ITEM["how"] = "down"
+FEED["items"] = [news(23, "Обрезанное 2", preview="Начало другого…")] + FEED["items"]
+orioks_watch.check_user(42)
+check("страница не открылась — шлём что есть", "Начало другого" in SENT[0][1], SENT)
+SENT.clear(); OPENED.clear(); ITEM["how"] = None
+FEED["items"] = [news(24, "Сухой", preview="Начало…")] + FEED["items"]
+orioks_watch.check_user(42, send=False)
+check("сухой прогон объявлений не открывает", not OPENED and not SENT)
+orioks_watch.remember(42, ["24"])
 
 # Молчание института не стоит человеку пароля — это уже ломалось раз.
 SENT.clear()
