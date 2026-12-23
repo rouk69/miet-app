@@ -1292,6 +1292,25 @@ SENT.clear()
 check("а вернувшийся — это новый балл",
       len(orioks_watch.check_grades(42)) == 1 and len(SENT) == 1, SENT)
 
+# Баллы проверяются первыми и сами натыкаются на кончившуюся сессию.
+# Раньше они стирали её молча, и об этом человек не узнавал вовсе.
+_real_study = orioks_web.study_json
+
+
+def _study_expired(cookie):
+    raise orioks_web.SessionExpired("Сессия ОРИОКС кончилась")
+
+
+orioks.save_cookie(42, "PHPSESSID=old")
+orioks.forget_materials(42)
+orioks_web.study_json = _study_expired
+SENT.clear()
+orioks_watch.check_grades(42)
+orioks_watch.check_user(42)
+check("сессия кончилась на баллах — человеку сказано, и один раз",
+      sum("войти заново" in t for _, t in SENT) == 1, SENT)
+orioks_web.study_json = _real_study
+
 # Сухой прогон ничего не записывает и не шлёт.
 EVENTS7[2]["current_grade"] = 25.0
 SENT.clear()

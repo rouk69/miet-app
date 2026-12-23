@@ -274,6 +274,14 @@ def messages(items: list) -> list:
 
 # ─────────────────────────── обход ───────────────────────────
 
+def _tell_expired(user_id: int) -> None:
+    notify.to_user(user_id, (
+        "🔑 <b>ОРИОКС попросил войти заново</b>\n\n"
+        "Сессия кончилась — это обычное дело. Открой раздел "
+        "«Учёба» в приложении и подключись ещё раз, тогда я снова "
+        "буду говорить о новых заданиях."))
+
+
 def check_user(user_id: int, send: bool = True) -> list:
     """
     Один студент: что у него появилось нового.
@@ -299,11 +307,7 @@ def check_user(user_id: int, send: bool = True) -> list:
         if send:
             orioks.drop_cookie(user_id)
             orioks.forget_materials(user_id)
-            notify.to_user(user_id, (
-                "🔑 <b>ОРИОКС попросил войти заново</b>\n\n"
-                "Сессия кончилась — это обычное дело. Открой раздел "
-                "«Учёба» в приложении и подключись ещё раз, тогда я снова "
-                "буду говорить о новых заданиях."))
+            _tell_expired(user_id)
         return []
     except orioks_web.WebError as e:
         # Институт молчит или сменил вёрстку. Доступ не трогаем: он
@@ -353,7 +357,12 @@ def check_grades(user_id: int, send: bool = True) -> list:
     try:
         # С досыпкой баллов с сайта: API от него отстаёт, и без неё
         # сторож молчал бы о том, что человек уже видит в ОРИОКС.
+        had = orioks.cookie_of(user_id)
         data = orioks.with_materials(user_id, orioks.tasks(token))
+        if send and had and not orioks.cookie_of(user_id):
+            # Сессию стёрли по дороге. Проверка объявлений придёт следом,
+            # увидит пустоту и промолчит — сказать об этом можем только мы.
+            _tell_expired(user_id)
     except orioks.OrioksError as e:
         log.info("баллы %s не забрались: %s", user_id, e)
         return []
