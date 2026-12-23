@@ -1,5 +1,5 @@
 /* Собрано tools/stamp.py из js/*.js — не правьте здесь.
-   Версия eaab140e. Исходники лежат рядом и остаются модулями. */
+   Версия 167b09af. Исходники лежат рядом и остаются модулями. */
 var __mod = {};
 /* ==== js\config.js ==== */
 __mod['js/config.js'] = (function () {
@@ -145,7 +145,7 @@ const API_BASE = base;
 // свежую ли страницу открыл человек: Telegram кеширует мини-приложения
 // по своим правилам, и «у меня ничего не поменялось» разбирается
 // сравнением этой строки, а не на слово.
-const BUILD = 'eaab140e';
+const BUILD = '167b09af';
 
 return {'MIRROR': MIRROR, 'rememberRoute': rememberRoute, 'apiBase': apiBase, 'fallBackToHome': fallBackToHome, 'switchRoute': switchRoute, 'routeFailed': routeFailed, 'routeReport': routeReport, 'API_BASE': API_BASE, 'BUILD': BUILD};
 })();
@@ -395,6 +395,7 @@ const DEFAULTS = {
   group: null,        // выбранная учебная группа
   theme: 'auto',      // auto | light | dark — «авто» повторяет тему Telegram
   weekShift: 0,       // поправка к вычисленной неделе цикла, если разошлась с деканатом
+  weekShiftSem: '',   // для какого семестра поправка: в новом цикл считается заново
   favorites: [],      // id избранных кружков
   seenNews: [],       // id прочитанных новостей
   hideEmptyDays: false,
@@ -415,9 +416,14 @@ const settings = read();
 // группу, чтобы не заставлять выбирать её второй раз.
 try {
   const fromBot = new URLSearchParams(location.search).get('group');
-  if (fromBot && fromBot !== settings.group) {
-    settings.group = fromBot;
-    localStorage.setItem(KEY, JSON.stringify(settings));
+  // Один раз за открытие: адрес переживает перезагрузку страницы, и группа
+  // из него затирала бы ту, что человек только что выбрал сам.
+  if (fromBot && sessionStorage.getItem('miet-url-group') !== fromBot) {
+    sessionStorage.setItem('miet-url-group', fromBot);
+    if (fromBot !== settings.group) {
+      settings.group = fromBot;
+      localStorage.setItem(KEY, JSON.stringify(settings));
+    }
   }
 } catch { /* приватный режим или странный URL — просто игнорируем */ }
 
@@ -1445,8 +1451,12 @@ const keyOf = (message, source, line) =>
  * шумом, в котором своё уже не найти. Считаем своим то, у чего нет
  * источника (inline-код страницы) или источник — наш файл.
  */
-function isOurs(source) {
+function isOurs(source, message = '') {
   const s = String(source || '');
+  // «Script error.» без источника браузер пишет про скрипт с ЧУЖОГО адреса
+  // (у нас это telegram-web-app.js). Ни строки, ни стека в ней нет, а в
+  // списке поломок она набрала 245 штук и заслоняла настоящие.
+  if (!s && /^script error\.?$/i.test(String(message).trim())) return false;
   if (!s) return true;
   if (/^(chrome|moz|safari)-extension:/.test(s)) return false;
   return s.includes('/js/') || s.endsWith('.js') || s.startsWith(location.origin);
@@ -1480,7 +1490,7 @@ function watchErrors(screenOf = () => '') {
       // у него нет message, зато есть target. Битая обложка новости —
       // не поломка приложения, и в список ей незачем.
       if (!e.message) return;
-      if (!isOurs(e.filename)) return;
+      if (!isOurs(e.filename, e.message)) return;
       send({
         message: e.message,
         source: e.filename || '',
@@ -1800,6 +1810,52 @@ function weekOfCycle(date, semestr, shift = 0) {
   return (((weeks + shift) % 4) + 4) % 4;
 }
 
+// Нерабочие праздничные дни (ст. 112 ТК): «месяц-день» → название.
+const HOLIDAYS = {
+  '2-23': 'День защитника Отечества', '3-8': 'Международный женский день',
+  '5-1': 'Праздник Весны и Труда', '5-9': 'День Победы',
+  '6-12': 'День России', '11-4': 'День народного единства',
+};
+for (let d = 1; d <= 8; d++) HOLIDAYS[`1-${d}`] = 'Новогодние каникулы';
+// Перенесённые постановлением правительства — их не вычислить.
+const MOVED_DAYS_OFF = { '2026-12-31': 'Новогодние каникулы' };
+
+/**
+ * Почему в этот день пар нет, хотя сетка их показывает. '' — учёба.
+ *
+ * miet.ru отдаёт сетку без дат: 1 января и в сессию она та же, что в
+ * октябре. Порт no_classes из bot/schedule_api.py — держать одинаковыми,
+ * check_app сверяет их по дням.
+ */
+function noClasses(date, semestr) {
+  const d = new Date(date.getFullYear(), date.getMonth(), date.getDate());
+  const key = x => `${x.getMonth() + 1}-${x.getDate()}`;
+  let name = HOLIDAYS[key(d)] || MOVED_DAYS_OFF[`${d.getFullYear()}-${key(d)}`];
+  if (!name && d.getDay() === 1) {
+    // Праздник выпал на воскресенье — выходной переезжает на понедельник.
+    const eve = new Date(d.getFullYear(), d.getMonth(), d.getDate() - 1);
+    if (eve.getMonth() !== 0) name = HOLIDAYS[key(eve)];
+  }
+  if (name) return `${name} — пар обычно нет`;
+
+  if (!/\d{4}\s*\/\s*\d{4}/.test(semestr || '')) return '';
+  const start = semesterStart(semestr);
+  const end = start.getMonth() === 8
+    ? new Date(start.getFullYear() + 1, 0, 1) : new Date(start.getFullYear(), 6, 1);
+  if (d < mondayOf(start)) return 'Семестр ещё не начался';
+  if (d >= end) return 'Семестр закончился — экзамены смотри на miet.ru';
+  return '';
+}
+
+/**
+ * На каком дне открываться: { off — сдвиг недели, day }. В воскресенье —
+ * ближайший понедельник, то есть уже следующей недели, а не прошедший.
+ */
+function nearestDay(now = new Date()) {
+  const day = ((now.getDay() + 6) % 7) + 1;
+  return day <= 6 ? { off: 0, day } : { off: 1, day: 1 };
+}
+
 /** Разбирает «[ФТД] [ДСТ] Быстрые алгоритмы [Лек]» на части. */
 function parseSubject(raw) {
   let name = String(raw || '').trim();
@@ -1978,16 +2034,29 @@ function fetchSchedule(group, { force = false } = {}) {
   return started;
 }
 
+/**
+ * Поправка недели живёт один семестр: в новом цикл начинается заново, и
+ * осенний сдвиг весной показывал бы чужую неделю. У бота то же правило —
+ * storage.shift_for.
+ */
+function dropOldShift(group, semestr) {
+  if (!settings.weekShift || !semestr || group !== settings.group) return;
+  if (!settings.weekShiftSem) save({ weekShiftSem: semestr });
+  else if (settings.weekShiftSem !== semestr) save({ weekShift: 0, weekShiftSem: '' });
+}
+
 async function load(group, force) {
   const cacheKey = CACHE_KEY(group);
   const copy = saved(group);
   if (!force && copy && Date.now() - copy.at < TTL) {
+    dropOldShift(group, copy.data.semestr);
     return withLunch({ ...copy.data, cached: true }, lunchOf(group));
   }
 
   const data = await race(group);
 
   if (data) {
+    dropOldShift(group, data.semestr);
     try {
       localStorage.setItem(cacheKey, JSON.stringify({ at: Date.now(), data }));
     } catch { /* переполнение хранилища — работаем без копии */ }
@@ -2176,7 +2245,9 @@ const minutes = t => {
  */
 function nowState(sched, week, now = new Date()) {
   const day = ((now.getDay() + 6) % 7) + 1;      // 1..7, где 7 — воскресенье
-  if (day > 6) return { current: null, next: null, progress: 0, day };
+  if (day > 6 || noClasses(now, sched?.semestr)) {
+    return { current: null, next: null, progress: 0, day, today: [] };
+  }
   const today = lessonsOf(sched, week, day);
   const mins = now.getHours() * 60 + now.getMinutes();
   let current = null, next = null, progress = 0;
@@ -2202,7 +2273,7 @@ function weekDates(base = new Date()) {
   });
 }
 
-return {'DAY_NAMES': DAY_NAMES, 'DAY_SHORT': DAY_SHORT, 'WEEK_NAMES': WEEK_NAMES, 'weekName': weekName, 'WEEK_SHORT': WEEK_SHORT, 'weekRange': weekRange, 'studyWeek': studyWeek, 'aheadTo': aheadTo, 'mondayOf': mondayOf, 'semesterStart': semesterStart, 'weekOfCycle': weekOfCycle, 'parseSubject': parseSubject, 'shortSemestr': shortSemestr, 'fetchSchedule': fetchSchedule, 'LUNCH_THIRD': LUNCH_THIRD, 'withLunch': withLunch, 'setLunch': setLunch, 'syncLunch': syncLunch, 'lessonsOf': lessonsOf, 'slotsOf': slotsOf, 'gapsOf': gapsOf, 'humanGap': humanGap, 'dayCounts': dayCounts, 'nowState': nowState, 'weekDates': weekDates};
+return {'DAY_NAMES': DAY_NAMES, 'DAY_SHORT': DAY_SHORT, 'WEEK_NAMES': WEEK_NAMES, 'weekName': weekName, 'WEEK_SHORT': WEEK_SHORT, 'weekRange': weekRange, 'studyWeek': studyWeek, 'aheadTo': aheadTo, 'mondayOf': mondayOf, 'semesterStart': semesterStart, 'weekOfCycle': weekOfCycle, 'noClasses': noClasses, 'nearestDay': nearestDay, 'parseSubject': parseSubject, 'shortSemestr': shortSemestr, 'fetchSchedule': fetchSchedule, 'LUNCH_THIRD': LUNCH_THIRD, 'withLunch': withLunch, 'setLunch': setLunch, 'syncLunch': syncLunch, 'lessonsOf': lessonsOf, 'slotsOf': slotsOf, 'gapsOf': gapsOf, 'humanGap': humanGap, 'dayCounts': dayCounts, 'nowState': nowState, 'weekDates': weekDates};
 })();
 
 /* ==== js\subjects.js ==== */
@@ -2765,6 +2836,7 @@ var subjectBadge = __mod['js/subjects.js']['subjectBadge'];
 var haptic = __mod['js/tg.js']['haptic'];
 var fetchSchedule = __mod['js/schedule.js']['fetchSchedule'];
 var weekOfCycle = __mod['js/schedule.js']['weekOfCycle'];
+var nearestDay = __mod['js/schedule.js']['nearestDay'];
 var weekName = __mod['js/schedule.js']['weekName'];
 var slotsOf = __mod['js/schedule.js']['slotsOf'];
 var DAY_SHORT = __mod['js/schedule.js']['DAY_SHORT'];
@@ -2890,7 +2962,7 @@ async function compareScreen() {
 
   const now = new Date();
   let week = 0;                      // уточним по расписанию, оно знает семестр
-  let day = Math.min(((now.getDay() + 6) % 7) + 1, 6);
+  let { day } = nearestDay(now);
 
   const node = screen({
     title: 'Две группы',
@@ -2945,7 +3017,7 @@ async function compareScreen() {
     // Неделю цикла считает расписание: семестр известен только ему, а
     // от него зависит, с какой недели цикл начался.
     if (!weekPicked) {
-      week = weekOfCycle(now, mine.semestr, settings.weekShift);
+      week = (weekOfCycle(now, mine.semestr, settings.weekShift) + nearestDay(now).off) % 4;
       weekPicked = true;
     }
     const perDay = weekTogether(mine, theirs, week);
@@ -3842,20 +3914,23 @@ var haptic = __mod['js/tg.js']['haptic'];
 var fetchSchedule = __mod['js/schedule.js']['fetchSchedule'];
 var weekOfCycle = __mod['js/schedule.js']['weekOfCycle'];
 var weekName = __mod['js/schedule.js']['weekName'];
+var nearestDay = __mod['js/schedule.js']['nearestDay'];
 var DAY_SHORT = __mod['js/schedule.js']['DAY_SHORT'];
 var DAY_NAMES = __mod['js/schedule.js']['DAY_NAMES'];
 
 // Слоты звонков МИЭТ. Время нужно до первого ответа сервера: экран
 // открывается на «сейчас», и вычислить текущую пару надо ещё до запроса.
+// Сетка та же, что в расписании miet.ru. 90-минутная — старая, её до сих
+// пор отдаёт API ОРИОКС: с ней экран показывал не ту пару.
 const BELLS = [
-  { pair: 1, from: '9:00', to: '10:30' },
-  { pair: 2, from: '10:40', to: '12:10' },
-  { pair: 3, from: '12:20', to: '13:50' },
-  { pair: 4, from: '14:20', to: '15:50' },
-  { pair: 5, from: '16:00', to: '17:30' },
-  { pair: 6, from: '17:40', to: '19:10' },
-  { pair: 7, from: '19:20', to: '20:50' },
-  { pair: 8, from: '21:00', to: '22:30' },
+  { pair: 1, from: '9:00', to: '10:20' },
+  { pair: 2, from: '10:30', to: '11:50' },
+  { pair: 3, from: '12:00', to: '13:20' },
+  { pair: 4, from: '14:00', to: '15:20' },
+  { pair: 5, from: '15:30', to: '16:50' },
+  { pair: 6, from: '17:00', to: '18:20' },
+  { pair: 7, from: '18:30', to: '19:50' },
+  { pair: 8, from: '20:00', to: '21:20' },
 ];
 
 const mins = t => {
@@ -4013,7 +4088,8 @@ async function freeRoomsScreen(params = {}) {
     if (weekKnown || !settings.group) return;
     try {
       const sched = await fetchSchedule(settings.group);
-      week = weekOfCycle(now, sched.semestr, settings.weekShift);
+      // В воскресенье экран открыт на понедельнике — уже следующей недели.
+      week = (weekOfCycle(now, sched.semestr, settings.weekShift) + nearestDay(now).off) % 4;
       weekKnown = true;
     } catch { /* без расписания остаёмся на первой неделе */ }
   };
@@ -4114,6 +4190,8 @@ var fetchSchedule = __mod['js/schedule.js']['fetchSchedule'];
 var weekOfCycle = __mod['js/schedule.js']['weekOfCycle'];
 var weekName = __mod['js/schedule.js']['weekName'];
 var semesterStart = __mod['js/schedule.js']['semesterStart'];
+var studyWeek = __mod['js/schedule.js']['studyWeek'];
+var noClasses = __mod['js/schedule.js']['noClasses'];
 var go = __mod['js/router.js']['go'];
 var openLink = __mod['js/tg.js']['openLink'];
 var screen = __mod['js/screens/common.js']['screen'];
@@ -4337,8 +4415,10 @@ async function datesScreen() {
   const now = new Date();
   const start = sched ? semesterStart(sched.semestr) : null;
   const week = sched ? weekOfCycle(now, sched.semestr, settings.weekShift) : null;
-  const passed = start
-    ? Math.max(0, Math.floor((now - start) / (7 * 24 * 3600 * 1000)) + 1) : null;
+  // Номер — тот же, что на экране расписания: недели идут с понедельника,
+  // а не с 1 сентября, которое бывает и вторником.
+  const current = sched ? studyWeek(now, sched.semestr) : null;
+  const closed = sched ? noClasses(now, sched.semestr) : '';
 
   slot.innerHTML = `
     ${sched ? `
@@ -4348,13 +4428,13 @@ async function datesScreen() {
           Сейчас ${weekName(week)}
         </div>
         <div class="row-subtitle">
-          Идёт ${passed}-я учебная неделя · семестр начался ${esc(human(start))}
+          ${closed ? esc(closed) : `Идёт ${current}-я учебная неделя`} · начало семестра — ${esc(human(start))}
         </div>
       </div>
 
       <div class="kpi-grid" style="margin-top:12px">
         <div class="kpi-tile">
-          <div class="kpi-number">${passed}</div>
+          <div class="kpi-number">${Math.max(0, current - 1)}</div>
           <div class="kpi-label">Недель позади</div>
         </div>
         <div class="kpi-tile">
@@ -5233,7 +5313,8 @@ function weekShiftSheet(base) {
       root.querySelector('#shift').addEventListener('click', e => {
         const b = e.target.closest('[data-shift]');
         if (!b) return;
-        save({ weekShift: +b.dataset.shift });
+        // Семестр допишет расписание при следующей загрузке (dropOldShift).
+        save({ weekShift: +b.dataset.shift, weekShiftSem: '' });
         haptic('medium');
         close();
         refresh();
@@ -5564,6 +5645,8 @@ var aheadTo = __mod['js/schedule.js']['aheadTo'];
 var setLunch = __mod['js/schedule.js']['setLunch'];
 var DAY_SHORT = __mod['js/schedule.js']['DAY_SHORT'];
 var DAY_NAMES = __mod['js/schedule.js']['DAY_NAMES'];
+var noClasses = __mod['js/schedule.js']['noClasses'];
+var nearestDay = __mod['js/schedule.js']['nearestDay'];
 var refresh = __mod['js/router.js']['refresh'];
 var haptic = __mod['js/tg.js']['haptic'];
 var hapticSelect = __mod['js/tg.js']['hapticSelect'];
@@ -5718,9 +5801,12 @@ async function scheduleScreen(params = {}) {
   const todayDay = ((now.getDay() + 6) % 7) + 1;
   // Неделя — это сдвиг от текущей: стрелками можно уйти и в следующий цикл,
   // а даты при этом честно идут дальше, а не возвращаются к началу круга.
-  let off = params.week != null ? aheadTo(params.week, curWeek) : 0;
+  // «Домой» — сегодня, а в воскресенье — ближайший понедельник.
+  const home = nearestDay(now);
+  let off = params.week != null ? aheadTo(params.week, curWeek)
+    : params.day == null ? home.off : 0;
   let week = (curWeek + off) % 4;
-  let day = params.day ?? (todayDay <= 6 ? todayDay : 1);
+  let day = params.day ?? home.day;
   const mondayAt = o => { const m = mondayOf(now); m.setDate(m.getDate() + o * 7); return m; };
 
   const node = screen({
@@ -5753,9 +5839,7 @@ async function scheduleScreen(params = {}) {
    * под ним, стрелки по краям; ниже — четыре одинаковые ячейки цикла.
    * Всё умещается в ширину самого узкого телефона — ничего не уезжает.
    */
-  // «Домой» — текущая неделя и сегодняшний день (в воскресенье — понедельник).
-  const homeDay = todayDay <= 6 ? todayDay : 1;
-  const away = () => off !== 0 || day !== homeDay;
+  const away = () => off !== home.off || day !== home.day;
 
   function drawWeeks() {
     const mon = mondayAt(off);
@@ -5781,7 +5865,7 @@ async function scheduleScreen(params = {}) {
           </button>`).join('')}
       </div>
       ${away() ? `<button class="wk-today" data-today>
-        ${icon('calendar', 15)} ${todayDay <= 6 ? 'К сегодняшнему дню' : 'К текущей неделе'}
+        ${icon('calendar', 15)} ${todayDay <= 6 ? 'К сегодняшнему дню' : 'К ближайшему понедельнику'}
       </button>` : ''}`;
   }
 
@@ -5809,7 +5893,8 @@ async function scheduleScreen(params = {}) {
     const isToday = mon.toDateString() === now.toDateString();
     // Спросить про обед стоит только там, где он что-то меняет: в дне
     // есть 3-я пара, а группа ещё не сказала, когда у неё перерыв.
-    const ask = !sched.lunch && items.some(s => s.pair === 3 && s.altFrom);
+    const closed = noClasses(mon, sched.semestr);
+    const ask = !closed && !sched.lunch && items.some(s => s.pair === 3 && s.altFrom);
     listEl.innerHTML = `
       ${ask ? `
         <div class="lunch-ask">
@@ -5824,8 +5909,9 @@ async function scheduleScreen(params = {}) {
         <div class="section-title">${DAY_NAMES[day]}</div>
         <span class="muted" style="font-size:14px;font-weight:600">${shortDate(mon)}</span>
       </div>
+      ${closed ? `<div class="warn-note">${icon('info', 16)} ${esc(closed)}.</div>` : ''}
       ${items.length
-        ? dayRows(items, isToday ? now : null)
+        ? dayRows(items, isToday && !closed ? now : null)
         : `<div class="card">${day === 6
           ? artState('rest', 'Суббота свободна', 'Пар в этот день нет')
           : artState('free', 'В этот день пар нет',
@@ -5845,7 +5931,7 @@ async function scheduleScreen(params = {}) {
     // Кнопок и стрелок много — легко уйти и потеряться. Одна кнопка
     // возвращает к сегодняшнему дню; видна, только когда ушёл.
     if (e.target.closest('[data-today]')) {
-      off = 0; week = curWeek; day = homeDay;
+      off = home.off; week = (curWeek + off) % 4; day = home.day;
       hapticSelect();
       drawWeeks(); drawDays(); drawList();
       return;
@@ -8710,6 +8796,18 @@ function pendingOf(all) {
     .sort((a, b) => (a.left ?? 9999) - (b.left ?? 9999));
 }
 
+/**
+ * Для главной: сперва то, что впереди, и только потом просроченное, от
+ * свежего к старому. В pendingOf просроченное стоит первым — на экране
+ * со списком это верно, а в трёх строчках главной сентябрьские хвосты
+ * вытесняли контрольную, которая завтра.
+ */
+function nearestOf(all) {
+  const list = pendingOf(all);
+  const late = t => t.left !== null && t.left < 0;
+  return [...list.filter(t => !late(t)), ...list.filter(late).reverse()];
+}
+
 const doneRow = t => `
   <div class="todo done">
     <div class="todo-main">
@@ -9588,7 +9686,7 @@ function linkify(text) {
 // пишут задания перечнем, и сплошным текстом он читается вдвое хуже.
 const NUMBERED = /^\s*(?:[0-9]{1,2}\s*[.)]|[А-Яа-яA-Za-z]\s*\)|[·•\-–])\s+/;
 
-return {'default': tasksScreen, 'weekMonday': weekMonday, 'subjectKey': subjectKey, 'lessonDay': lessonDay, 'newsDate': newsDate, 'fileLook': fileLook, 'flatten': flatten, 'pendingOf': pendingOf, 'num': num, 'standing': standing, 'agoLabel': agoLabel, 'recentGrades': recentGrades, 'linkify': linkify, 'NUMBERED': NUMBERED, 'subjectLook': subjectLook};
+return {'default': tasksScreen, 'weekMonday': weekMonday, 'subjectKey': subjectKey, 'lessonDay': lessonDay, 'newsDate': newsDate, 'fileLook': fileLook, 'flatten': flatten, 'pendingOf': pendingOf, 'nearestOf': nearestOf, 'num': num, 'standing': standing, 'agoLabel': agoLabel, 'recentGrades': recentGrades, 'linkify': linkify, 'NUMBERED': NUMBERED, 'subjectLook': subjectLook};
 })();
 
 /* ==== js\screens\home.js ==== */
@@ -9608,6 +9706,7 @@ var weekName = __mod['js/schedule.js']['weekName'];
 var nowState = __mod['js/schedule.js']['nowState'];
 var slotsOf = __mod['js/schedule.js']['slotsOf'];
 var semesterStart = __mod['js/schedule.js']['semesterStart'];
+var noClasses = __mod['js/schedule.js']['noClasses'];
 var DAY_NAMES = __mod['js/schedule.js']['DAY_NAMES'];
 var go = __mod['js/router.js']['go'];
 var switchTab = __mod['js/router.js']['switchTab'];
@@ -9631,7 +9730,7 @@ var teacherOf = __mod['js/screens/schedule.js']['teacherOf'];
 var subjectBadge = __mod['js/subjects.js']['subjectBadge'];
 var feedRow = __mod['js/screens/feed.js']['feedRow'];
 var flatten = __mod['js/screens/tasks.js']['flatten'];
-var pendingOf = __mod['js/screens/tasks.js']['pendingOf'];
+var nearestOf = __mod['js/screens/tasks.js']['nearestOf'];
 var subjectLook = __mod['js/screens/tasks.js']['subjectLook'];
 var art = __mod['js/art.js']['art'];
 var artState = __mod['js/art.js']['artState'];
@@ -9881,6 +9980,8 @@ async function renderStudy(slot) {
     try {
       data = await get('/api/orioks', { timeout: 25000, retries: 0 });
     } catch { return; }
+    // Ответ бывает пустым (не JSON) — роняло блок и попадало в поломки.
+    if (!data) return;
     studyCache = { at: Date.now(), data };
   }
   if (!data.linked || data.error || !data.tasks) return;
@@ -9894,7 +9995,7 @@ async function renderStudy(slot) {
 
   // Три ближайших несданных. Больше — уже список дел, а он на своём
   // экране; здесь нужно только «что горит».
-  const soon = pendingOf(flatten(data.tasks, sched, start, settings.weekShift))
+  const soon = nearestOf(flatten(data.tasks, sched, start, settings.weekShift))
     .slice(0, 3);
   if (!soon.length) return;
 
@@ -9984,7 +10085,9 @@ async function renderNow(slot, now) {
 
   const week = weekOfCycle(now, sched.semestr, settings.weekShift);
   const { current, next, progress, day } = nowState(sched, week, now);
-  const today = day <= 6 ? slotsOf(sched, week, day) : [];
+  // Праздник, сессия, каникулы: сетка прежняя, а пар нет.
+  const closed = day <= 6 ? noClasses(now, sched.semestr) : '';
+  const today = day <= 6 && !closed ? slotsOf(sched, week, day) : [];
 
   const card = current
     ? `<div class="now-card">
@@ -10015,8 +10118,8 @@ async function renderNow(slot, now) {
          </div>`
       : `<div class="now-card rest has-art">
            <div class="has-art-body">
-             <div class="now-kicker">${day > 6 ? 'Воскресенье' : 'На сегодня всё'}</div>
-             <div class="now-title">Пар больше нет</div>
+             <div class="now-kicker">${day > 6 ? 'Воскресенье' : closed ? 'Сегодня без пар' : 'На сегодня всё'}</div>
+             <div class="now-title">${closed ? 'Можно выдохнуть' : 'Пар больше нет'}</div>
              <div class="now-meta muted">
                <span>${esc(settings.group)}</span><span>${weekName(week)}</span>
              </div>
@@ -10036,7 +10139,7 @@ async function renderNow(slot, now) {
         ? artState('rest', 'Воскресенье — выходной',
           'Расписание всей недели цикла — на своей вкладке')
         : artState('free', 'В этот день пар нет',
-          'Свободно: можно закрыть хвосты или выдохнуть')}</div>`}`;
+          closed || 'Свободно: можно закрыть хвосты или выдохнуть')}</div>`}`;
 }
 
 return {'default': home, 'applyAccess': applyAccess};

@@ -102,13 +102,35 @@ def _cache_get(key: str, ttl: int | None):
 def _cache_put(key: str, data) -> None:
     _mem[key] = (time.time(), data)
     try:
-        json.dump(data, open(_cache_path(key), "w", encoding="utf-8"),
-                  ensure_ascii=False)
+        # Через временный файл: перезапуск посреди записи оставлял бы
+        # обрезанную копию — ту самую, что нужна, когда сайт молчит.
+        path = _cache_path(key)
+        tmp = f"{path}.{threading.get_ident()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, path)
     except OSError:
         pass       # кеш не критичен, работаем и без него
 
 
 # ─────────────────────── даты и недели ───────────────────────
+
+def msk_now(utc: dt.datetime | None = None) -> dt.datetime:
+    """
+    Московское время без пометки пояса.
+
+    Контейнер в облаке живёт по UTC, и date.today() там до трёх ночи —
+    вчера: человек, проверявший после полуночи завтрашние пары, получал
+    ушедший день, а отметка «идёт сейчас» отставала на три часа.
+    """
+    utc = utc or dt.datetime.now(dt.timezone.utc)
+    return utc.replace(tzinfo=None) + dt.timedelta(hours=3)
+
+
+def today() -> dt.date:
+    """Сегодня в Москве. dt.date.today() в боте не использовать."""
+    return msk_now().date()
+
 
 def monday_of(d: dt.date) -> dt.date:
     """Понедельник недели, в которую попадает дата (воскресенье — к прошедшей)."""
@@ -119,10 +141,10 @@ def semester_start(semestr: str) -> dt.date:
     """Осенний семестр считаем с 1 сентября, весенний — с 9 февраля."""
     m = re.search(r"(\d{4})\s*/\s*(\d{4})", semestr or "")
     autumn = bool(re.search(r"осен", semestr or "", re.I))
-    today = dt.date.today()
     if not m:
-        return (dt.date(today.year, 9, 1) if autumn or today.month >= 8
-                else dt.date(today.year, 2, 9))
+        now = today()
+        return (dt.date(now.year, 9, 1) if autumn or now.month >= 8
+                else dt.date(now.year, 2, 9))
     return dt.date(int(m.group(1)), 9, 1) if autumn else dt.date(int(m.group(2)), 2, 9)
 
 
@@ -140,6 +162,49 @@ def week_of_cycle(d: dt.date, semestr: str, shift: int = 0) -> int:
     start = monday_of(semester_start(semestr))
     weeks = (monday_of(d) - start).days // 7
     return (weeks + shift) % 4
+
+
+# Нерабочие праздничные дни (ст. 112 ТК) — одинаковые каждый год.
+HOLIDAYS = {**{(1, d): "Новогодние каникулы" for d in range(1, 9)},
+            (2, 23): "День защитника Отечества",
+            (3, 8): "Международный женский день",
+            (5, 1): "Праздник Весны и Труда",
+            (5, 9): "День Победы",
+            (6, 12): "День России",
+            (11, 4): "День народного единства"}
+
+# Выходные, перенесённые постановлением правительства: их не вычислить.
+MOVED_DAYS_OFF = {dt.date(2026, 12, 31): "Новогодние каникулы"}
+
+
+def no_classes(d: dt.date, semestr: str) -> str:
+    """
+    Почему в этот день пар нет, хотя сетка их показывает. Пусто — учёба.
+
+    miet.ru отдаёт четырёхнедельную сетку без дат: первого января и в
+    разгар сессии она та же, что в октябре, и бот честно присылал бы в
+    7:30 «первая пара в 9:00». Точных сроков сессии сайт не сообщает,
+    поэтому границы взяты с запасом: осенняя сетка кончается с годом,
+    весенняя — с июнем. Порт noClasses из js/schedule.js — держать
+    одинаковыми, check_app сверяет их по дням.
+    """
+    name = HOLIDAYS.get((d.month, d.day)) or MOVED_DAYS_OFF.get(d)
+    if not name and d.isoweekday() == 1:
+        # Праздник выпал на воскресенье — выходной переезжает на понедельник.
+        eve = d - dt.timedelta(days=1)
+        name = HOLIDAYS.get((eve.month, eve.day)) if eve.month != 1 else None
+    if name:
+        return f"{name} — пар обычно нет"
+
+    if not re.search(r"\d{4}\s*/\s*\d{4}", semestr or ""):
+        return ""                      # семестр неизвестен — не выдумываем
+    start = semester_start(semestr)
+    end = dt.date(start.year + 1, 1, 1) if start.month == 9 else dt.date(start.year, 7, 1)
+    if d < monday_of(start):
+        return "Семестр ещё не начался"
+    if d >= end:
+        return "Семестр закончился — экзамены смотри на miet.ru"
+    return ""
 
 
 def human_date(d: dt.date) -> str:
@@ -198,9 +263,22 @@ def fetch_groups(force: bool = False) -> list[str]:
         hit = _cache_get("groups", GROUPS_TTL)
         if hit:
             return hit
-    r = _session.get(GROUPS_API, timeout=25)
-    r.encoding = "utf-8"
-    groups = r.json()
+    try:
+        r = _session.get(GROUPS_API, timeout=25)
+        r.encoding = "utf-8"
+        if r.status_code != 200:
+            raise RuntimeError(f"Список групп недоступен ({r.status_code})")
+        groups = r.json()
+        # Заглушка сайта вместо списка не должна затереть хороший кеш.
+        if not isinstance(groups, list) or not groups:
+            raise RuntimeError("Список групп пришёл пустым")
+    except Exception as e:                              # noqa: BLE001
+        # Как и у расписания: вчерашний список лучше, чем «недоступно».
+        old_copy = _cache_get("groups", ttl=None)
+        if old_copy:
+            log.info("miet.ru молчит (%s) — список групп сохранённый", e)
+            return old_copy
+        raise
     _cache_put("groups", groups)
     return groups
 
@@ -478,7 +556,7 @@ def resolve_group(query: str, groups: list[str]) -> list[str]:
             if q in re.sub(r"\s+", "", g.lower()).replace("ё", "е")]
 
 
-def date_for(week: int, day: int, cur_week: int, today: dt.date | None = None,
+def date_for(week: int, day: int, cur_week: int, now: dt.date | None = None,
              off: int | None = None) -> dt.date:
     """
     Календарная дата для дня выбранной недели.
@@ -489,10 +567,10 @@ def date_for(week: int, day: int, cur_week: int, today: dt.date | None = None,
     НАЗАД: вместо 28 сентября бот показывал 31 августа. Номер в цикле
     повторяется каждые четыре недели, а сдвиг — нет.
     """
-    today = today or dt.date.today()
+    now = now or today()
     if off is None:
         off = week - cur_week
-    mon = monday_of(today) + dt.timedelta(weeks=off)
+    mon = monday_of(now) + dt.timedelta(weeks=off)
     return mon + dt.timedelta(days=day - 1)
 
 

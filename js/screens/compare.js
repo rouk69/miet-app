@@ -19,7 +19,7 @@ import { screen, pickGroup } from './common.js';
 import { subjectBadge } from '../subjects.js';
 import { haptic } from '../tg.js';
 import {
-  fetchSchedule, weekOfCycle, weekName, slotsOf, DAY_SHORT, DAY_NAMES,
+  fetchSchedule, weekOfCycle, nearestDay, weekName, slotsOf, DAY_SHORT, DAY_NAMES,
 } from '../schedule.js';
 
 // С чем сравниваем. Живёт в модуле, а не в параметрах экрана: человек
@@ -142,7 +142,7 @@ export default async function compareScreen() {
 
   const now = new Date();
   let week = 0;                      // уточним по расписанию, оно знает семестр
-  let day = Math.min(((now.getDay() + 6) % 7) + 1, 6);
+  let { day } = nearestDay(now);
 
   const node = screen({
     title: 'Две группы',
@@ -197,7 +197,7 @@ export default async function compareScreen() {
     // Неделю цикла считает расписание: семестр известен только ему, а
     // от него зависит, с какой недели цикл начался.
     if (!weekPicked) {
-      week = weekOfCycle(now, mine.semestr, settings.weekShift);
+      week = (weekOfCycle(now, mine.semestr, settings.weekShift) + nearestDay(now).off) % 4;
       weekPicked = true;
     }
     const perDay = weekTogether(mine, theirs, week);

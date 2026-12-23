@@ -170,12 +170,13 @@ def day_html(group: str, sched: dict, week: int, day: int, cur_week: int,
              now: dt.datetime | None = None, custom: bool = True,
              webapp_url: str | None = None, buttons: bool = True,
              off: int | None = None) -> str:
-    now = now or dt.datetime.now()
+    now = now or api.msk_now()
     date = api.date_for(week, day, cur_week, now.date(), off=off)
     is_today = date == now.date()
     slots = api.slots_of(sched, week, day)
+    off_day = api.no_classes(date, sched.get("semestr", ""))
     live = render._now_pair(api.lessons_of(sched, week, day), now) \
-        if is_today else None
+        if is_today and not off_day else None
 
     head = (f'<h3>{em.ico("calendar", custom)} {api.DAY_NAMES[day]} · '
             f'{api.human_date(date)}{" · сегодня" if is_today else ""}</h3>')
@@ -185,6 +186,10 @@ def day_html(group: str, sched: dict, week: int, day: int, cur_week: int,
     if sem:
         sub_bits.append(sem)
     sub = f'<p><i>{" · ".join(sub_bits)}</i></p>'
+    if off_day:
+        sub += f'<blockquote>🎄 <b>{esc(off_day)}</b></blockquote>' \
+            if date.month in (1, 12) else \
+            f'<blockquote>📌 <b>{esc(off_day)}</b></blockquote>'
 
     if slots:
         body = (f'<table bordered compact>'
@@ -233,6 +238,9 @@ def week_html(group: str, sched: dict, week: int, cur_week: int,
                     line += f' · <i>{" / ".join(rooms)}</i>'
                 lines.append(line)
             right = "<br>".join(lines)
+            off_day = api.no_classes(date, sched.get("semestr", ""))
+            if off_day:
+                right = f"<b>{esc(off_day)}</b><br>{right}"
         rows_html.append(
             f'<tr><td align="center" valign="middle">{left}</td>'
             f'<td valign="middle">{right}</td></tr>')
@@ -305,7 +313,7 @@ def support_html(custom: bool = True, webapp_url: str | None = None) -> str:
             'берутся с miet.ru.</i></p>')
     btns = [button("Написать автору", type="url",
                    url=f"https://t.me/{render.OWNER}", style=STYLE_ACTIVE)]
-    link = webapp_link(webapp_url)
+    link = kbs.webapp_link(webapp_url)
     if link:
         btns.append(button("Приложение", type="web_app", url=link))
     return head + body + row(*btns)

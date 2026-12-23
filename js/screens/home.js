@@ -3,7 +3,7 @@
 import { icon } from '../icons.js';
 import { esc, listCard, listRow, toast } from '../ui.js';
 import { data, settings } from '../store.js';
-import { fetchSchedule, weekOfCycle, weekName, nowState, slotsOf, semesterStart, DAY_NAMES }
+import { fetchSchedule, weekOfCycle, weekName, nowState, slotsOf, semesterStart, noClasses, DAY_NAMES }
   from '../schedule.js';
 import { go, switchTab } from '../router.js';
 import { tgUser, openLink, haptic, hapticNotify, addToHome, homeStatus, onHomeAdded } from '../tg.js';
@@ -12,7 +12,7 @@ import { screen, pickGroup, newsRow, humanDate, iconBtn } from './common.js';
 import { dayRows, teacherOf } from './schedule.js';
 import { subjectBadge } from '../subjects.js';
 import { feedRow } from './feed.js';
-import { flatten, pendingOf, subjectLook } from './tasks.js';
+import { flatten, nearestOf, subjectLook } from './tasks.js';
 import { art, artState } from '../art.js';
 
 // ОРИОКС и личный кабинет — внешние сервисы, но студенту они нужнее
@@ -260,6 +260,8 @@ async function renderStudy(slot) {
     try {
       data = await get('/api/orioks', { timeout: 25000, retries: 0 });
     } catch { return; }
+    // Ответ бывает пустым (не JSON) — роняло блок и попадало в поломки.
+    if (!data) return;
     studyCache = { at: Date.now(), data };
   }
   if (!data.linked || data.error || !data.tasks) return;
@@ -273,7 +275,7 @@ async function renderStudy(slot) {
 
   // Три ближайших несданных. Больше — уже список дел, а он на своём
   // экране; здесь нужно только «что горит».
-  const soon = pendingOf(flatten(data.tasks, sched, start, settings.weekShift))
+  const soon = nearestOf(flatten(data.tasks, sched, start, settings.weekShift))
     .slice(0, 3);
   if (!soon.length) return;
 
@@ -363,7 +365,9 @@ async function renderNow(slot, now) {
 
   const week = weekOfCycle(now, sched.semestr, settings.weekShift);
   const { current, next, progress, day } = nowState(sched, week, now);
-  const today = day <= 6 ? slotsOf(sched, week, day) : [];
+  // Праздник, сессия, каникулы: сетка прежняя, а пар нет.
+  const closed = day <= 6 ? noClasses(now, sched.semestr) : '';
+  const today = day <= 6 && !closed ? slotsOf(sched, week, day) : [];
 
   const card = current
     ? `<div class="now-card">
@@ -394,8 +398,8 @@ async function renderNow(slot, now) {
          </div>`
       : `<div class="now-card rest has-art">
            <div class="has-art-body">
-             <div class="now-kicker">${day > 6 ? 'Воскресенье' : 'На сегодня всё'}</div>
-             <div class="now-title">Пар больше нет</div>
+             <div class="now-kicker">${day > 6 ? 'Воскресенье' : closed ? 'Сегодня без пар' : 'На сегодня всё'}</div>
+             <div class="now-title">${closed ? 'Можно выдохнуть' : 'Пар больше нет'}</div>
              <div class="now-meta muted">
                <span>${esc(settings.group)}</span><span>${weekName(week)}</span>
              </div>
@@ -415,5 +419,5 @@ async function renderNow(slot, now) {
         ? artState('rest', 'Воскресенье — выходной',
           'Расписание всей недели цикла — на своей вкладке')
         : artState('free', 'В этот день пар нет',
-          'Свободно: можно закрыть хвосты или выдохнуть')}</div>`}`;
+          closed || 'Свободно: можно закрыть хвосты или выдохнуть')}</div>`}`;
 }

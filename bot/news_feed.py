@@ -45,6 +45,9 @@ EVERY = 3 * 60 * 60
 # наберёт ленту, дальше почти всегда всё уже будет на месте.
 BATCH = 12
 
+# Сколько пустых новостей за заход пробуем дочитать заново.
+REFILL = 6
+
 # Блок с телом новости. Порядок важен: первый подходящий и берём.
 BODY_SELECTORS = ".news-detail, .detail-text, .article-content, .content"
 
@@ -106,16 +109,55 @@ def _article(url: str) -> tuple:
         log.warning("новость %s не открылась: %s", url, e)
         return "", ""
 
-    body = s.select_one(BODY_SELECTORS)
+    body = _body(s)
     if body is None:
         # Без тела новости брать <p> со всей страницы нельзя: там меню,
         # футер и списки подразделений — в ленте это выглядит как мусор.
         log.info("у новости %s не нашлось блока с текстом", url)
         return "", _cover(s, only_body=False)
 
-    paras = [_clean(p.get_text()) for p in body.find_all("p")]
-    text = "\n\n".join(p for p in paras if len(p) > 40)[:3500]
+    text = text_of(s)
+    if not text:
+        log.warning("у новости %s текст не разобрался — вёрстка miet.ru "
+                    "изменилась?", url)
     return text, _cover(body)
+
+
+def _body(s):
+    """Самый точный блок с телом: селекторы идут от узкого к широкому.
+    select_one со списком взял бы первый ПО СТРАНИЦЕ, то есть обёртку."""
+    for sel in BODY_SELECTORS.split(", "):
+        found = s.select_one(sel)
+        if found is not None and _clean(found.get_text()):
+            return found
+    return None
+
+
+def text_of(s) -> str:
+    """
+    Текст новости: из абзацев, а нет их — из строк блока.
+
+    Одними <p> обойтись не вышло: у свежих новостей текст стоит прямо в
+    блоке через переносы, и в ленту попадали голые заголовки. Во втором
+    случае вокруг может лежать меню, поэтому ссылки, списки и служебные
+    блоки не читаем, а короткие строки отбрасываем.
+    """
+    body = _body(s)
+    if body is None:
+        return ""
+    paras = [t for t in (_clean(p.get_text()) for p in body.find_all("p"))
+             if len(t) > 40]
+    if not paras:
+        body = BeautifulSoup(str(body), "html.parser")
+        for junk in body.select("script, style, nav, header, footer, aside, "
+                                "form, button, ul, h1"):
+            junk.decompose()
+        for br in body.find_all("br"):
+            br.replace_with("\n")
+        for block in body.find_all(["div", "section", "li", "td", "blockquote"]):
+            block.append("\n")
+        paras = [t for t in map(_clean, body.get_text().split("\n")) if len(t) > 40]
+    return "\n\n".join(dict.fromkeys(paras))[:3500]
 
 
 def _cover(node, only_body: bool = True) -> str:
@@ -146,10 +188,16 @@ def sync_once() -> int:
         return 0
 
     added = 0
+    refill = REFILL
     for num, url, title in items:
         # Полный текст тянем только за теми, которых у нас ещё нет: иначе
         # каждый заход означал бы десяток лишних запросов к чужому сайту.
         if not posts.add_news(num, title, "", url):
+            # Уже есть, но без текста: страница не открылась или не
+            # разобралась. Пробуем ещё, понемногу за заход.
+            if refill and posts.news_without_text(num):
+                refill -= 1
+                posts.update_news(num, _article(url)[0])
             continue
         text, media = _article(url)
         posts.update_news(num, text, media)

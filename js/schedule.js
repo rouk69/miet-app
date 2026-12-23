@@ -99,6 +99,52 @@ export function weekOfCycle(date, semestr, shift = 0) {
   return (((weeks + shift) % 4) + 4) % 4;
 }
 
+// Нерабочие праздничные дни (ст. 112 ТК): «месяц-день» → название.
+const HOLIDAYS = {
+  '2-23': 'День защитника Отечества', '3-8': 'Международный женский день',
+  '5-1': 'Праздник Весны и Труда', '5-9': 'День Победы',
+  '6-12': 'День России', '11-4': 'День народного единства',
+};
+for (let d = 1; d <= 8; d++) HOLIDAYS[`1-${d}`] = 'Новогодние каникулы';
+// Перенесённые постановлением правительства — их не вычислить.
+const MOVED_DAYS_OFF = { '2026-12-31': 'Новогодние каникулы' };
+
+/**
+ * Почему в этот день пар нет, хотя сетка их показывает. '' — учёба.
+ *
+ * miet.ru отдаёт сетку без дат: 1 января и в сессию она та же, что в
+ * октябре. Порт no_classes из bot/schedule_api.py — держать одинаковыми,
+ * check_app сверяет их по дням.
+ */
+export function noClasses(date, semestr) {
+  const d = new Date(date.getFullYear(), date.getMonth(), date.getDate());
+  const key = x => `${x.getMonth() + 1}-${x.getDate()}`;
+  let name = HOLIDAYS[key(d)] || MOVED_DAYS_OFF[`${d.getFullYear()}-${key(d)}`];
+  if (!name && d.getDay() === 1) {
+    // Праздник выпал на воскресенье — выходной переезжает на понедельник.
+    const eve = new Date(d.getFullYear(), d.getMonth(), d.getDate() - 1);
+    if (eve.getMonth() !== 0) name = HOLIDAYS[key(eve)];
+  }
+  if (name) return `${name} — пар обычно нет`;
+
+  if (!/\d{4}\s*\/\s*\d{4}/.test(semestr || '')) return '';
+  const start = semesterStart(semestr);
+  const end = start.getMonth() === 8
+    ? new Date(start.getFullYear() + 1, 0, 1) : new Date(start.getFullYear(), 6, 1);
+  if (d < mondayOf(start)) return 'Семестр ещё не начался';
+  if (d >= end) return 'Семестр закончился — экзамены смотри на miet.ru';
+  return '';
+}
+
+/**
+ * На каком дне открываться: { off — сдвиг недели, day }. В воскресенье —
+ * ближайший понедельник, то есть уже следующей недели, а не прошедший.
+ */
+export function nearestDay(now = new Date()) {
+  const day = ((now.getDay() + 6) % 7) + 1;
+  return day <= 6 ? { off: 0, day } : { off: 1, day: 1 };
+}
+
 /** Разбирает «[ФТД] [ДСТ] Быстрые алгоритмы [Лек]» на части. */
 export function parseSubject(raw) {
   let name = String(raw || '').trim();
@@ -277,16 +323,29 @@ export function fetchSchedule(group, { force = false } = {}) {
   return started;
 }
 
+/**
+ * Поправка недели живёт один семестр: в новом цикл начинается заново, и
+ * осенний сдвиг весной показывал бы чужую неделю. У бота то же правило —
+ * storage.shift_for.
+ */
+function dropOldShift(group, semestr) {
+  if (!settings.weekShift || !semestr || group !== settings.group) return;
+  if (!settings.weekShiftSem) save({ weekShiftSem: semestr });
+  else if (settings.weekShiftSem !== semestr) save({ weekShift: 0, weekShiftSem: '' });
+}
+
 async function load(group, force) {
   const cacheKey = CACHE_KEY(group);
   const copy = saved(group);
   if (!force && copy && Date.now() - copy.at < TTL) {
+    dropOldShift(group, copy.data.semestr);
     return withLunch({ ...copy.data, cached: true }, lunchOf(group));
   }
 
   const data = await race(group);
 
   if (data) {
+    dropOldShift(group, data.semestr);
     try {
       localStorage.setItem(cacheKey, JSON.stringify({ at: Date.now(), data }));
     } catch { /* переполнение хранилища — работаем без копии */ }
@@ -475,7 +534,9 @@ const minutes = t => {
  */
 export function nowState(sched, week, now = new Date()) {
   const day = ((now.getDay() + 6) % 7) + 1;      // 1..7, где 7 — воскресенье
-  if (day > 6) return { current: null, next: null, progress: 0, day };
+  if (day > 6 || noClasses(now, sched?.semestr)) {
+    return { current: null, next: null, progress: 0, day, today: [] };
+  }
   const today = lessonsOf(sched, week, day);
   const mins = now.getHours() * 60 + now.getMinutes();
   let current = null, next = null, progress = 0;

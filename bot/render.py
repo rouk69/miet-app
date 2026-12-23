@@ -162,12 +162,14 @@ def schedule_card(group: str, sched: dict, week: int, day: int, cur_week: int,
                   now: dt.datetime | None = None, custom: bool = True,
                   off: int | None = None) -> str:
     """Основная карточка расписания на конкретный день."""
-    now = now or dt.datetime.now()
+    now = now or api.msk_now()
     date = api.date_for(week, day, cur_week, now.date(), off=off)
     is_today = date == now.date()
 
     slots = api.slots_of(sched, week, day)
-    live = _now_pair(api.lessons_of(sched, week, day), now) if is_today else None
+    off_day = api.no_classes(date, sched.get("semestr", ""))
+    live = (_now_pair(api.lessons_of(sched, week, day), now)
+            if is_today and not off_day else None)
 
     head = f"{em.ico('calendar', custom)} <b>{api.DAY_NAMES[day]} · {api.human_date(date)}</b>"
     if is_today:
@@ -178,6 +180,8 @@ def schedule_card(group: str, sched: dict, week: int, day: int, cur_week: int,
     if sem:
         sub_bits.append(sem)
     sub = "<i>" + " · ".join(sub_bits) + "</i>"
+    if off_day:
+        sub += f"\n\n{'🎄' if date.month in (1, 12) else '📌'} <b>{esc(off_day)}</b>"
 
     if not slots:
         body = "\n<blockquote>☕ <b>Пар нет</b>\nМожно выдохнуть</blockquote>"
@@ -241,6 +245,9 @@ def week_card(group: str, sched: dict, week: int, cur_week: int,
             return out + (f" · <i>{' / '.join(rooms)}</i>" if rooms else "")
 
         rows = "\n".join(line(sl) for sl in slots)
+        off_day = api.no_classes(date, sched.get("semestr", ""))
+        if off_day:
+            rows = f"<b>{esc(off_day)}</b>\n{rows}"
         lines.append(
             f"<blockquote expandable>{head} — {counts[d]} "
             f"{plural(counts[d], 'пара', 'пары', 'пар')}\n{rows}</blockquote>")
@@ -290,6 +297,7 @@ def help_text(bot_username: str = "") -> str:
             "/group — сменить группу\n"
             "/shift — поправка недели цикла\n"
             "/lunch — когда у группы обед (время 3-й пары)\n"
+            "/fix — если приложение не открывается\n"
             "/support — связаться с автором</blockquote>\n"
             "<blockquote><b>В любом чате</b>\n"
             f"Напиши <code>{mention}</code> и пробел — бот предложит вставить "

@@ -361,6 +361,20 @@ CASES = [
     ("во время пары показываем её", "String(pairNow(new Date(2026, 8, 16, 9, 30)))", "1"),
     ("в перерыв — следующую", "String(pairNow(new Date(2026, 8, 16, 10, 35)))", "2"),
     ("поздно вечером — первую", "String(pairNow(new Date(2026, 8, 16, 23, 30)))", "1"),
+    # Сетка звонков — та же, что в расписании: 80 минут, а не 90.
+    ("первая пара кончилась в 10:20", "String(pairNow(new Date(2026, 8, 16, 10, 25)))", "2"),
+    ("в 17:05 идёт шестая", "String(pairNow(new Date(2026, 8, 16, 17, 5)))", "6"),
+    ("в воскресенье ближайший день — понедельник следующей недели",
+     "JSON.stringify(_sc.nearestDay(new Date(2026, 11, 13)))", '{"off":1,"day":1}'),
+    ("в будни — сегодня",
+     "JSON.stringify(_sc.nearestDay(new Date(2026, 11, 16)))", '{"off":0,"day":3}'),
+    ("ближайшие дела — впереди, а не полугодовой давности",
+     "_t.nearestOf([{task:1,left:-90,n:'a'},{task:1,left:-2,n:'b'},{task:1,left:5,n:'c'},"
+     "{task:1,left:1,n:'d'}]).map(function (x) { return x.n; }).join('')", "dcba"),
+    ("безымянная «Script error.» — не наша",
+     "String(__mod['js/oops.js'].isOurs('', 'Script error.'))", "false"),
+    ("а наша без источника — наша",
+     "String(__mod['js/oops.js'].isOurs('', 'x is not defined'))", "true"),
     ("свободна до конца дня", "untilText({ until_pair: null })", "до конца дня"),
     ("свободна до времени",
      "untilText({ until_pair: 4, until_time: '14:20' })", "до 14:20"),
@@ -441,6 +455,17 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from bot.schedule_api import WEEK_NAMES as _BOT_WEEKS  # noqa: E402
 CASES += [(f"неделя {i} у бота та же", f"weekName({i})", n)
           for i, n in enumerate(_BOT_WEEKS)]
+
+# Дни без пар бот и приложение считают порознь — сверяем весь учебный год.
+import datetime as _dt  # noqa: E402
+from bot.schedule_api import no_classes as _bot_off  # noqa: E402
+for _sem in ("Осенний семестр 2026/2027", "Весенний семестр 2026/2027", ""):
+    _days = [_dt.date(2026, 8, 20) + _dt.timedelta(days=i) for i in range(400)]
+    CASES.append((f"дни без пар у бота те же: {_sem or 'семестр неизвестен'}",
+                  "(function () { var out = []; for (var i = 0; i < 400; i++) "
+                  f"out.push(_sc.noClasses(new Date(2026, 7, 20 + i), '{_sem}')); "
+                  "return out.join('|'); })()",
+                  "|".join(_bot_off(d, _sem) for d in _days)))
 
 
 # Модули в сборке завёрнуты, глобальных имён нет: достаём нужное из

@@ -57,8 +57,12 @@ PAUSE = 0.12
 TICK = 5 * 60
 
 
+class Gone(Exception):
+    """Человек закрыл личку боту: повторять сегодня бессмысленно."""
+
+
 def msk_now() -> dt.datetime:
-    return dt.datetime.utcnow() + dt.timedelta(hours=3)
+    return api.msk_now()
 
 
 def time_to_send(now: dt.datetime | None = None) -> bool:
@@ -82,7 +86,8 @@ def card(group: str, uid: int, custom: bool = True,
     sched = api.with_lunch(api.fetch_schedule(group), storage.lunch_for(uid, group))
     today = msk_now().date()
     day = today.isoweekday()
-    if day > 6:
+    # Праздник, сессия, каникулы: сетка та же, а пар нет — не будим.
+    if day > 6 or api.no_classes(today, sched.get("semestr", "")):
         return None
 
     shift = storage.shift_for(uid, sched.get("semestr", ""))
@@ -174,27 +179,14 @@ def send_all(send_rich, send_plain, now: dt.datetime | None = None,
             # иначе следующий круг попробует снова.
             storage.morning_sent(uid, today)
             continue
-        rich_html, plain = made
-        ok = False
         try:
-            ok = send_rich(uid, rich_html)
-        except Exception as e:                          # noqa: BLE001
-            log.info("rich-карточка %s не ушла: %s", uid, e)
-        if not ok:
-            try:
-                ok = send_plain(uid, plain)
-            except Exception as e:                      # noqa: BLE001
-                log.info("утренняя карточка %s не ушла: %s", uid, e)
-        if not ok:
-            # Последняя попытка — без премиум-эмодзи: их Telegram
-            # отклоняет целиком у тех, кому имя бота не куплено на
-            # Fragment, а расписание человеку нужно в любом виде.
-            try:
-                simple = card(group, uid, custom=False,
-                              webapp_url=link_for(uid))
-                ok = bool(simple) and send_plain(uid, simple[1])
-            except Exception as e:                      # noqa: BLE001
-                log.info("простая карточка %s не ушла: %s", uid, e)
+            ok = _deliver(uid, group, made, send_rich, send_plain, link_for)
+        except Gone as e:
+            # Раньше таким людям бот стучался по три раза каждые пять
+            # минут до десяти утра — сотня отказов на человека в день.
+            log.info("утро: %s недоступен (%s), сегодня больше не пробую", uid, e)
+            storage.morning_sent(uid, today)
+            ok = False
         if ok:
             storage.morning_sent(uid, today)
             sent += 1
@@ -202,6 +194,30 @@ def send_all(send_rich, send_plain, now: dt.datetime | None = None,
     if sent:
         log.info("утренних карточек отправлено: %d", sent)
     return sent
+
+
+def _deliver(uid: int, group: str, made: tuple, send_rich, send_plain,
+             link_for) -> bool:
+    """Таблицей, цитатами, цитатами без премиум-эмодзи — что пройдёт."""
+    rich_html, plain = made
+
+    def simple() -> bool:
+        # Премиум-эмодзи Telegram отклоняет целиком у тех, кому имя бота
+        # не куплено на Fragment, а расписание нужно в любом виде.
+        again = card(group, uid, custom=False, webapp_url=link_for(uid))
+        return bool(again) and send_plain(uid, again[1])
+
+    for name, attempt in (("таблица", lambda: send_rich(uid, rich_html)),
+                          ("карточка", lambda: send_plain(uid, plain)),
+                          ("простая карточка", simple)):
+        try:
+            if attempt():
+                return True
+        except Gone:
+            raise
+        except Exception as e:                          # noqa: BLE001
+            log.info("утро: %s для %s не ушла: %s", name, uid, e)
+    return False
 
 
 def run_in_background(send_rich, send_plain, webapp_url: str | None = None,

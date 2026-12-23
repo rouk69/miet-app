@@ -93,7 +93,7 @@ check("частичный поиск даёт несколько", len(api.resol
 check("мусор ничего не находит", api.resolve_group("щщщ", groups) == [])
 
 print("\n5. Карточка расписания")
-cur = api.week_of_cycle(dt.date.today(), sched["semestr"])
+cur = api.week_of_cycle(api.today(), sched["semestr"])
 card = render.schedule_card("ПИН-31", sched, cur, 3, cur)
 check("карточка не пустая", len(card) > 80)
 check("есть blockquote", "<blockquote>" in card)

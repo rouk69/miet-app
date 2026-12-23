@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import functools
 import logging
 import os
 import re
@@ -164,7 +165,54 @@ _custom_emoji = {"direct": True, "inline": True}
 # Rich-сообщения (Bot API 10.1+) дают настоящие таблицы и кнопки в тексте.
 # Если сервер или клиент их не примет — молча возвращаемся к обычным
 # сообщениям с цитатами: они работают везде.
-_rich = {"direct": True, "inline": True}
+class Switch(dict):
+    """
+    Флаги «Telegram это принимает». Отказ помним четверть часа, не вечно:
+    причина бывает временной, а раньше один отказ оставлял всех без
+    таблиц до следующего перезапуска контейнера.
+    """
+
+    MEMORY = 15 * 60
+
+    def __init__(self, *names: str):
+        super().__init__({n: True for n in names})
+        self.since: dict[str, float] = {}
+
+    def __setitem__(self, name: str, on: bool) -> None:
+        super().__setitem__(name, on)
+        self.since[name] = time.time()
+
+    def __getitem__(self, name: str) -> bool:
+        if not super().__getitem__(name) and time.time() - self.since[name] > self.MEMORY:
+            self[name] = True
+        return super().__getitem__(name)
+
+
+_rich = Switch("direct", "inline")
+
+# Отказы про одного человека или одно сообщение. К таблицам отношения не
+# имеют: человек закрыл личку, сообщение удалили, кнопка устарела.
+PERSONAL = ("blocked by the user", "user is deactivated", "chat not found",
+            "message to edit not found", "message can't be edited",
+            "message_id_invalid", "query is too old",
+            "bot was kicked", "not enough rights", "have no rights")
+
+
+def is_personal(e: ApiTelegramException) -> bool:
+    text = str(e).lower()
+    return e.error_code == 403 or any(p in text for p in PERSONAL)
+
+
+def rich_failed(scope: str, e: ApiTelegramException) -> None:
+    """
+    Отключает таблицы, если дело в них. Беду одного человека отдаёт
+    дальше — обычная карточка ему тоже не дойдёт. Временный сбой Telegram
+    (429, 5xx) таблиц не отключает, но обычную карточку попробовать стоит.
+    """
+    if is_personal(e):
+        raise e
+    if e.error_code != 429 and e.error_code < 500:
+        _rich[scope] = False
 
 
 def _custom_emoji_rejected(e: Exception) -> bool:
@@ -223,10 +271,24 @@ def seen(user: types.User, what: str, throttle: int = 0) -> bool:
         return True
 
 
-def today_day() -> int:
-    """1..6 для Пн..Сб; воскресенье показываем как понедельник."""
-    d = dt.date.today().isoweekday()
-    return d if d <= 6 else 1
+def today_slot() -> tuple[int, int]:
+    """
+    (сдвиг недели, день) для «сегодня».
+
+    В воскресенье показываем понедельник — БЛИЖАЙШИЙ, то есть уже
+    следующей недели: раньше воскресным вечером бот открывал понедельник
+    шестидневной давности. Порт nearestDay из js/schedule.js.
+    """
+    d = api.today().isoweekday()
+    return (0, d) if d <= 6 else (1, 1)
+
+
+def pick_day(off: int | None, day: int | None) -> tuple[int, int]:
+    """Чего не выбрали — берём от сегодняшнего дня."""
+    near_off, near_day = today_slot()
+    if off is None:
+        off = near_off if day is None else 0
+    return api.clamp_off(off), near_day if day is None else max(1, min(6, day))
 
 
 def sched_for(group: str, uid: int | None = None) -> dict:
@@ -242,10 +304,9 @@ def build_rich_day(group: str, off: int | None = None, day: int | None = None,
     sched = sched_for(group, uid)
     if uid is not None:
         shift = storage.shift_for(uid, sched["semestr"])
-    cur_week = api.week_of_cycle(dt.date.today(), sched["semestr"], shift)
-    off = 0 if off is None else api.clamp_off(off)
+    cur_week = api.week_of_cycle(api.today(), sched["semestr"], shift)
+    off, d = pick_day(off, day)
     w = (cur_week + off) % 4
-    d = today_day() if day is None else max(1, min(6, day))
     html = rich.day_html(group, sched, w, d, cur_week, custom=custom,
                          webapp_url=app_url(uid) if webapp else None, off=off)
     return html, sched, cur_week
@@ -265,10 +326,9 @@ def build_day(group: str, off: int | None = None, day: int | None = None,
     sched = sched_for(group, uid)
     if uid is not None:
         shift = storage.shift_for(uid, sched["semestr"])
-    cur_week = api.week_of_cycle(dt.date.today(), sched["semestr"], shift)
-    off = 0 if off is None else api.clamp_off(off)
+    cur_week = api.week_of_cycle(api.today(), sched["semestr"], shift)
+    off, d = pick_day(off, day)
     w = (cur_week + off) % 4
-    d = today_day() if day is None else max(1, min(6, day))
     text = render.schedule_card(group, sched, w, d, cur_week, custom=custom, off=off)
     kb = kbs.day_keyboard(group, sched, w, d, cur_week,
                           app_url(uid) if webapp else None, off=off)
@@ -323,7 +383,7 @@ def edit_day(call: types.CallbackQuery, group: str, off: int | None,
                                          webapp=webapp, custom=c,
                                          uid=uid)[0]), scope)
         except ApiTelegramException as e:
-            _rich[scope] = False
+            rich_failed(scope, e)
             log.warning("rich-правка недоступна (%s) — перехожу на обычные", e)
     with_emoji_fallback(
         lambda c: safe_edit(call, *build_day(group, off, day, shift,
@@ -341,7 +401,7 @@ def show_prefixes(call: types.CallbackQuery, groups: list[str],
                 call, None, None,
                 rich_html=rich.prefixes_html(groups, current, custom=c)), scope)
         except ApiTelegramException as e:
-            _rich[scope] = False
+            rich_failed(scope, e)
             log.warning("rich-выбор в правке недоступен (%s)", e)
     safe_edit(call, "🎓 <b>Выбор группы</b>\n\nСначала направление, потом номер.",
               kbs.prefixes_keyboard(groups, current))
@@ -357,7 +417,7 @@ def show_group_list(call: types.CallbackQuery, groups: list[str], prefix: str,
                 rich_html=rich.group_list_html(groups, prefix, current,
                                                custom=c)), scope)
         except ApiTelegramException as e:
-            _rich[scope] = False
+            rich_failed(scope, e)
             log.warning("rich-список групп недоступен (%s)", e)
     safe_edit(call,
               f"🎓 <b>{render.esc(prefix)}</b>\n\nНажми свою группу — "
@@ -382,7 +442,7 @@ def ask_group(chat_id: int, current: str | None = None) -> None:
                 chat_id, types.InputRichMessage(
                     html=rich.prefixes_html(groups, current, custom=c))))
         except ApiTelegramException as e:
-            _rich["direct"] = False
+            rich_failed("direct", e)
             log.warning("rich-выбор группы недоступен (%s)", e)
 
     if groups:
@@ -482,7 +542,7 @@ def cmd_start(m: types.Message) -> None:
                                          app_url(m.from_user.id), custom=c))))
             sent_rich = True
         except ApiTelegramException as e:
-            _rich["direct"] = False
+            rich_failed("direct", e)
             log.warning("rich-приветствие недоступно (%s)", e)
         except Exception as e:
             # Сеть отвалилась посреди отправки. Простое сообщение короче и
@@ -533,7 +593,7 @@ def cmd_tomorrow(m: types.Message) -> None:
     ctx = user_ctx(m.from_user.id)
     if not ctx["group"]:
         return ask_group(m.chat.id)
-    today = dt.date.today()
+    today = api.today()
     tomorrow = today + dt.timedelta(days=1)
     day = tomorrow.isoweekday()
     if day > 6:                     # воскресенье — показываем понедельник
@@ -552,7 +612,9 @@ def cmd_week(m: types.Message) -> None:
     if not ctx["group"]:
         return ask_group(m.chat.id)
     sched = sched_for(ctx["group"], m.from_user.id)
-    cur = api.week_of_cycle(dt.date.today(), sched["semestr"], ctx["shift"])
+    # shift_for, а не ctx["shift"]: поправка прошлого семестра не действует.
+    cur = api.week_of_cycle(api.today(), sched["semestr"],
+                            storage.shift_for(m.from_user.id, sched["semestr"]))
     if _rich["direct"]:
         try:
             return with_emoji_fallback(lambda c: bot.send_rich_message(
@@ -560,7 +622,7 @@ def cmd_week(m: types.Message) -> None:
                     html=rich.week_html(ctx["group"], sched, cur, cur, custom=c,
                                         webapp_url=app_url(m.from_user.id)))))
         except ApiTelegramException as e:
-            _rich["direct"] = False
+            rich_failed("direct", e)
             log.warning("rich-свод недоступен (%s)", e)
     with_emoji_fallback(lambda c: bot.send_message(
         m.chat.id, render.week_card(ctx["group"], sched, cur, cur, custom=c),
@@ -580,7 +642,7 @@ def cmd_support(m: types.Message) -> None:
                     html=rich.support_html(custom=c,
                                            webapp_url=app_url(m.from_user.id)))))
         except ApiTelegramException as e:
-            _rich["direct"] = False
+            rich_failed("direct", e)
             log.warning("rich-поддержка недоступна (%s)", e)
     kb = types.InlineKeyboardMarkup()
     kb.row(types.InlineKeyboardButton(
@@ -674,10 +736,12 @@ def cmd_shift(m: types.Message) -> None:
         return
     ctx = user_ctx(m.from_user.id)
     base = None                         # неделя цикла без поправки
+    shift = ctx["shift"]
     if ctx["group"]:
         try:
-            base = api.week_of_cycle(dt.date.today(),
-                                     api.fetch_schedule(ctx["group"])["semestr"])
+            sem = api.fetch_schedule(ctx["group"])["semestr"]
+            base = api.week_of_cycle(api.today(), sem)
+            shift = storage.shift_for(m.from_user.id, sem)
         except Exception:
             pass
     kb = types.InlineKeyboardMarkup()
@@ -685,13 +749,13 @@ def cmd_shift(m: types.Message) -> None:
         # Спрашиваем «какая неделя сейчас» словами официального расписания,
         # а не «+1, +2»: кнопка несёт сдвиг, который к этой неделе приводит.
         btns = [types.InlineKeyboardButton(
-            ("• " if (base + ctx["shift"]) % 4 == w else "") + api.week_name(w),
+            ("• " if (base + shift) % 4 == w else "") + api.week_name(w),
             callback_data=kbs.cb("shift", (w - base) % 4)) for w in range(4)]
         kb.row(*btns[:2])
         kb.row(*btns[2:])
         text = ("🔧 <b>Поправка недели</b>\n\n"
                 "Бот считает неделю от начала семестра. Сейчас у него "
-                f"<b>{api.week_name(base + ctx['shift'])}</b>. Если в официальном "
+                f"<b>{api.week_name(base + shift)}</b>. Если в официальном "
                 "расписании другая — выбери её.")
     else:
         kb.row(*[types.InlineKeyboardButton(
@@ -730,6 +794,10 @@ def cmd_lunch(m: types.Message) -> None:
     bot.send_message(m.chat.id, LUNCH_TEXT.format(group=render.esc(ctx["group"])), reply_markup=kb)
 
 
+SITE_SILENT = ("⚠️ Сайт МИЭТ сейчас не отвечает, а сохранённой копии нет. "
+               "Попробуй через пару минут.")
+
+
 def send_day(chat_id: int, group: str, off: int | None = None,
              day: int | None = None, shift: int = 0,
              uid: int | None = None) -> None:
@@ -742,11 +810,11 @@ def send_day(chat_id: int, group: str, off: int | None = None,
                     html=build_rich_day(group, off, day, shift, custom=c,
                                        uid=uid)[0])))
         except ApiTelegramException as e:
-            _rich["direct"] = False
+            rich_failed("direct", e)
             log.warning("rich-сообщения недоступны (%s) — перехожу на обычные", e)
         except Exception:
             log.exception("расписание не загрузилось")
-            return bot.send_message(chat_id, "⚠️ Не получилось загрузить расписание")
+            return bot.send_message(chat_id, SITE_SILENT)
 
     def attempt(custom: bool):
         text, kb, _, _ = build_day(group, off, day, shift, custom=custom,
@@ -757,10 +825,12 @@ def send_day(chat_id: int, group: str, off: int | None = None,
         with_emoji_fallback(attempt)
     except ApiTelegramException as e:
         log.warning("не отправилось: %s", e)
-        bot.send_message(chat_id, f"⚠️ Telegram не принял сообщение: {e}")
-    except Exception as e:
+        if not is_personal(e):
+            bot.send_message(chat_id, "⚠️ Не получилось показать расписание — "
+                                      "попробуй ещё раз или напиши /support")
+    except Exception:
         log.exception("расписание не загрузилось")
-        bot.send_message(chat_id, f"⚠️ Не получилось загрузить расписание: {e}")
+        bot.send_message(chat_id, SITE_SILENT)
 
 
 # ─────────────────────── посты в ленту ───────────────────────
@@ -917,7 +987,8 @@ def on_text(m: types.Message) -> None:
     try:
         groups = api.fetch_groups()
     except Exception as e:
-        return bot.send_message(m.chat.id, f"⚠️ Список групп недоступен: {e}")
+        log.info("список групп недоступен: %s", e)
+        return bot.send_message(m.chat.id, SITE_SILENT)
 
     matches = api.resolve_group(query, groups)
     if not matches:
@@ -1004,7 +1075,8 @@ def on_callback(call: types.CallbackQuery) -> None:
             # В уже отправленных сообщениях лежит номер недели цикла (0..3).
             # Трактуем его как ближайшую такую неделю впереди — не назад.
             week, day, group = int(parts[1]) % 4, int(parts[2]), parts[3]
-            cur = api.week_of_cycle(dt.date.today(), sched_for(group, uid)["semestr"], shift)
+            sem = sched_for(group, uid)["semestr"]
+            cur = api.week_of_cycle(api.today(), sem, storage.shift_for(uid, sem))
             edit_day(call, group, api.ahead_off(week, cur), day, shift, scope, uid)
             return bot.answer_callback_query(call.id)
 
@@ -1016,7 +1088,8 @@ def on_callback(call: types.CallbackQuery) -> None:
         if action in ("w", "W"):                # свод на неделю
             group = parts[2]
             sched = sched_for(group, uid)
-            cur = api.week_of_cycle(dt.date.today(), sched["semestr"], shift)
+            cur = api.week_of_cycle(api.today(), sched["semestr"],
+                                    storage.shift_for(uid, sched["semestr"]))
             # «W» несёт сдвиг от текущей недели, старое «w» — номер в цикле.
             off = (api.clamp_off(int(parts[1])) if action == "W"
                    else api.ahead_off(int(parts[1]) % 4, cur))
@@ -1032,7 +1105,7 @@ def on_callback(call: types.CallbackQuery) -> None:
                         scope)
                     return bot.answer_callback_query(call.id)
                 except ApiTelegramException as e:
-                    _rich[scope] = False
+                    rich_failed(scope, e)
                     log.warning("rich-свод в правке недоступен (%s)", e)
             with_emoji_fallback(lambda c: safe_edit(
                 call, render.week_card(group, sched, week, cur, custom=c, off=off),
@@ -1088,10 +1161,14 @@ def on_callback(call: types.CallbackQuery) -> None:
         bot.answer_callback_query(call.id)
 
     except Exception as e:
-        log.exception("ошибка в кнопке %s", call.data)
+        if isinstance(e, ApiTelegramException) and is_personal(e):
+            log.info("кнопка %s: %s", call.data, e)
+        else:
+            log.exception("ошибка в кнопке %s", call.data)
         try:
-            bot.answer_callback_query(call.id, f"Ошибка: {e}", show_alert=True)
-        except ApiTelegramException:
+            bot.answer_callback_query(
+                call.id, "Не получилось — попробуй ещё раз через минуту", show_alert=True)
+        except Exception:                                   # noqa: BLE001
             pass
 
 
@@ -1140,19 +1217,26 @@ def on_inline(q: types.InlineQuery) -> None:
                 continue
             fetched += 1
         try:
-            text, kb, sched, cur = build_day(group, None, None, ctx["shift"],
+            sem = (sched or api.fetch_schedule(group))["semestr"]
+            shift = storage.shift_for(q.from_user.id, sem)
+            text, kb, sched, cur = build_day(group, None, None, shift,
                                              webapp=False,
                                              custom=_custom_emoji["inline"])
         except Exception:
             log.warning("inline: расписание %s не загрузилось", group)
             continue
-        lessons = api.lessons_of(sched, cur, today_day())
-        desc = (f"{len(lessons)} {render.plural(len(lessons), 'пара', 'пары', 'пар')} · "
-                f"{api.week_name(cur)}") if lessons else "Сегодня пар нет"
+        off, day = today_slot()
+        week = (cur + off) % 4
+        when = "сегодня" if not off else "понедельник"
+        # Слоты, а не записи: подгруппы — одна пара.
+        n = len(api.slots_of(sched, week, day))
+        closed = api.no_classes(api.date_for(week, day, cur, off=off), sched["semestr"])
+        desc = closed or (f"{n} {render.plural(n, 'пара', 'пары', 'пар')} · "
+                          f"{api.week_name(week)}" if n else "Пар нет")
         content, markup = None, kb
         if _rich["inline"]:
             try:
-                html = build_rich_day(group, None, None, ctx["shift"],
+                html = build_rich_day(group, None, None, shift,
                                       webapp=False,
                                       custom=_custom_emoji["inline"])[0]
                 # Кнопки уже внутри разметки — отдельная клавиатура не нужна.
@@ -1165,7 +1249,7 @@ def on_inline(q: types.InlineQuery) -> None:
                 text, parse_mode="HTML", disable_web_page_preview=True)
         results.append(types.InlineQueryResultArticle(
             id=f"day-{i}-{group}",
-            title=f"📅 {group} — сегодня",
+            title=f"📅 {group} — {when}",
             description=desc,
             input_message_content=content,
             reply_markup=markup,
@@ -1188,6 +1272,46 @@ def on_inline(q: types.InlineQuery) -> None:
         return on_inline(q)
 
 
+# ─────────────────── ошибка одного — не беда всех ───────────────────
+
+def guarded(fn):
+    """
+    Не выпускает ошибку обработчика наружу.
+
+    telebot на любое исключение из обработчика останавливает опрос:
+    сетевую ошибку или опечатку в одной команде чувствовали ВСЕ — бот
+    замолкал на секунды, а при повторах пауза доходила до минуты.
+    """
+    @functools.wraps(fn)
+    def run(update, *args, **kw):
+        try:
+            return fn(update, *args, **kw)
+        except Exception as e:                              # noqa: BLE001
+            if isinstance(e, ApiTelegramException) and is_personal(e):
+                log.info("%s: %s", fn.__name__, e)
+                return None
+            log.exception("обработчик %s сорвался", fn.__name__)
+            if isinstance(update, types.Message):
+                text = ("⚠️ Не получилось — попробуй ещё раз через минуту."
+                        if isinstance(e, ApiTelegramException) else SITE_SILENT
+                        if fn in SCHEDULE_COMMANDS else
+                        "⚠️ Не получилось — попробуй ещё раз через минуту.")
+                try:
+                    bot.send_message(update.chat.id, text)
+                except Exception:                           # noqa: BLE001
+                    log.info("и сказать об этом не вышло")
+            return None
+    return run
+
+
+SCHEDULE_COMMANDS = {cmd_today, cmd_tomorrow, cmd_week}
+
+for _handlers in (bot.message_handlers, bot.callback_query_handlers,
+                  bot.inline_handlers):
+    for _h in _handlers:
+        _h["function"] = guarded(_h["function"])
+
+
 # ─────────────────────────── запуск ───────────────────────────
 
 def main() -> None:
@@ -1206,6 +1330,7 @@ def main() -> None:
             types.BotCommand("shift", "Поправка недели цикла"),
             types.BotCommand("lunch", "Обед группы — время 3-й пары"),
             types.BotCommand("help", "Как пользоваться"),
+            types.BotCommand("fix", "Приложение не открывается"),
             types.BotCommand("support", "Связаться с автором"),
             types.BotCommand("post", "Написать пост в ленту"),
         ])
@@ -1304,6 +1429,8 @@ def main() -> None:
             bot.send_rich_message(uid, types.InputRichMessage(html=html))
             return True
         except ApiTelegramException as e:
+            if e.error_code == 403 or "chat not found" in str(e).lower():
+                raise morning.Gone(str(e))
             log.info("утренняя таблица %s не ушла: %s", uid, e)
             return False
 
@@ -1312,6 +1439,8 @@ def main() -> None:
             bot.send_message(uid, text, disable_web_page_preview=True)
             return True
         except ApiTelegramException as e:
+            if e.error_code == 403 or "chat not found" in str(e).lower():
+                raise morning.Gone(str(e))
             log.info("утреннее письмо %s не ушло: %s", uid, e)
             return False
 

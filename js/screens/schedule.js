@@ -8,6 +8,7 @@ import { settings, save } from '../store.js';
 import {
   fetchSchedule, weekOfCycle, slotsOf, dayCounts, mondayOf, shortSemestr,
   gapsOf, humanGap, weekName, WEEK_SHORT, weekRange, studyWeek, aheadTo, setLunch, DAY_SHORT, DAY_NAMES,
+  noClasses, nearestDay,
 } from '../schedule.js';
 import { refresh } from '../router.js';
 import { haptic, hapticSelect } from '../tg.js';
@@ -159,9 +160,12 @@ export default async function scheduleScreen(params = {}) {
   const todayDay = ((now.getDay() + 6) % 7) + 1;
   // Неделя — это сдвиг от текущей: стрелками можно уйти и в следующий цикл,
   // а даты при этом честно идут дальше, а не возвращаются к началу круга.
-  let off = params.week != null ? aheadTo(params.week, curWeek) : 0;
+  // «Домой» — сегодня, а в воскресенье — ближайший понедельник.
+  const home = nearestDay(now);
+  let off = params.week != null ? aheadTo(params.week, curWeek)
+    : params.day == null ? home.off : 0;
   let week = (curWeek + off) % 4;
-  let day = params.day ?? (todayDay <= 6 ? todayDay : 1);
+  let day = params.day ?? home.day;
   const mondayAt = o => { const m = mondayOf(now); m.setDate(m.getDate() + o * 7); return m; };
 
   const node = screen({
@@ -194,9 +198,7 @@ export default async function scheduleScreen(params = {}) {
    * под ним, стрелки по краям; ниже — четыре одинаковые ячейки цикла.
    * Всё умещается в ширину самого узкого телефона — ничего не уезжает.
    */
-  // «Домой» — текущая неделя и сегодняшний день (в воскресенье — понедельник).
-  const homeDay = todayDay <= 6 ? todayDay : 1;
-  const away = () => off !== 0 || day !== homeDay;
+  const away = () => off !== home.off || day !== home.day;
 
   function drawWeeks() {
     const mon = mondayAt(off);
@@ -222,7 +224,7 @@ export default async function scheduleScreen(params = {}) {
           </button>`).join('')}
       </div>
       ${away() ? `<button class="wk-today" data-today>
-        ${icon('calendar', 15)} ${todayDay <= 6 ? 'К сегодняшнему дню' : 'К текущей неделе'}
+        ${icon('calendar', 15)} ${todayDay <= 6 ? 'К сегодняшнему дню' : 'К ближайшему понедельнику'}
       </button>` : ''}`;
   }
 
@@ -250,7 +252,8 @@ export default async function scheduleScreen(params = {}) {
     const isToday = mon.toDateString() === now.toDateString();
     // Спросить про обед стоит только там, где он что-то меняет: в дне
     // есть 3-я пара, а группа ещё не сказала, когда у неё перерыв.
-    const ask = !sched.lunch && items.some(s => s.pair === 3 && s.altFrom);
+    const closed = noClasses(mon, sched.semestr);
+    const ask = !closed && !sched.lunch && items.some(s => s.pair === 3 && s.altFrom);
     listEl.innerHTML = `
       ${ask ? `
         <div class="lunch-ask">
@@ -265,8 +268,9 @@ export default async function scheduleScreen(params = {}) {
         <div class="section-title">${DAY_NAMES[day]}</div>
         <span class="muted" style="font-size:14px;font-weight:600">${shortDate(mon)}</span>
       </div>
+      ${closed ? `<div class="warn-note">${icon('info', 16)} ${esc(closed)}.</div>` : ''}
       ${items.length
-        ? dayRows(items, isToday ? now : null)
+        ? dayRows(items, isToday && !closed ? now : null)
         : `<div class="card">${day === 6
           ? artState('rest', 'Суббота свободна', 'Пар в этот день нет')
           : artState('free', 'В этот день пар нет',
@@ -286,7 +290,7 @@ export default async function scheduleScreen(params = {}) {
     // Кнопок и стрелок много — легко уйти и потеряться. Одна кнопка
     // возвращает к сегодняшнему дню; видна, только когда ушёл.
     if (e.target.closest('[data-today]')) {
-      off = 0; week = curWeek; day = homeDay;
+      off = home.off; week = (curWeek + off) % 4; day = home.day;
       hapticSelect();
       drawWeeks(); drawDays(); drawList();
       return;

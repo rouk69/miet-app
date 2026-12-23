@@ -23,19 +23,21 @@ import { artState } from '../art.js';
 import { screen } from './common.js';
 import { go } from '../router.js';
 import { haptic } from '../tg.js';
-import { fetchSchedule, weekOfCycle, weekName, DAY_SHORT, DAY_NAMES } from '../schedule.js';
+import { fetchSchedule, weekOfCycle, weekName, nearestDay, DAY_SHORT, DAY_NAMES } from '../schedule.js';
 
 // Слоты звонков МИЭТ. Время нужно до первого ответа сервера: экран
 // открывается на «сейчас», и вычислить текущую пару надо ещё до запроса.
+// Сетка та же, что в расписании miet.ru. 90-минутная — старая, её до сих
+// пор отдаёт API ОРИОКС: с ней экран показывал не ту пару.
 export const BELLS = [
-  { pair: 1, from: '9:00', to: '10:30' },
-  { pair: 2, from: '10:40', to: '12:10' },
-  { pair: 3, from: '12:20', to: '13:50' },
-  { pair: 4, from: '14:20', to: '15:50' },
-  { pair: 5, from: '16:00', to: '17:30' },
-  { pair: 6, from: '17:40', to: '19:10' },
-  { pair: 7, from: '19:20', to: '20:50' },
-  { pair: 8, from: '21:00', to: '22:30' },
+  { pair: 1, from: '9:00', to: '10:20' },
+  { pair: 2, from: '10:30', to: '11:50' },
+  { pair: 3, from: '12:00', to: '13:20' },
+  { pair: 4, from: '14:00', to: '15:20' },
+  { pair: 5, from: '15:30', to: '16:50' },
+  { pair: 6, from: '17:00', to: '18:20' },
+  { pair: 7, from: '18:30', to: '19:50' },
+  { pair: 8, from: '20:00', to: '21:20' },
 ];
 
 const mins = t => {
@@ -193,7 +195,8 @@ export default async function freeRoomsScreen(params = {}) {
     if (weekKnown || !settings.group) return;
     try {
       const sched = await fetchSchedule(settings.group);
-      week = weekOfCycle(now, sched.semestr, settings.weekShift);
+      // В воскресенье экран открыт на понедельнике — уже следующей недели.
+      week = (weekOfCycle(now, sched.semestr, settings.weekShift) + nearestDay(now).off) % 4;
       weekKnown = true;
     } catch { /* без расписания остаёмся на первой неделе */ }
   };

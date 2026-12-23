@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import functools
 import gzip
 import json
 import logging
@@ -1286,6 +1287,12 @@ def static_file(path: str):
     return rel, blob, mime
 
 
+@functools.lru_cache(maxsize=48)
+def _squeezed(blob: bytes) -> bytes:
+    """Сжатие раздаваемого файла — один раз, а не на каждое открытие."""
+    return gzip.compress(blob, 6)
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "miet-api"
     protocol_version = "HTTP/1.1"
@@ -1356,7 +1363,7 @@ class Handler(BaseHTTPRequestHandler):
         encoding = None
         if (len(blob) > 1400 and mime.split("/")[0] in ("text", "application")
                 and "gzip" in self.headers.get("Accept-Encoding", "")):
-            blob = gzip.compress(blob, 6)
+            blob = _squeezed(blob)
             encoding = "gzip"
 
         self.send_response(200)
@@ -1413,6 +1420,9 @@ class Handler(BaseHTTPRequestHandler):
                 length = 0
             cap = MAX_BODY_UPLOAD if url.path in UPLOAD_PATHS else MAX_BODY
             if length > cap:
+                # Тело осталось непрочитанным: в живом соединении оно
+                # сошло бы за начало следующего запроса.
+                self.close_connection = True
                 self._send(413, {"error": "Слишком большой запрос"})
                 return
             if length:

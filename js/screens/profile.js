@@ -306,7 +306,8 @@ function weekShiftSheet(base) {
       root.querySelector('#shift').addEventListener('click', e => {
         const b = e.target.closest('[data-shift]');
         if (!b) return;
-        save({ weekShift: +b.dataset.shift });
+        // Семестр допишет расписание при следующей загрузке (dropOldShift).
+        save({ weekShift: +b.dataset.shift, weekShiftSem: '' });
         haptic('medium');
         close();
         refresh();

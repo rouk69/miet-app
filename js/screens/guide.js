@@ -8,7 +8,7 @@
 import { icon } from '../icons.js';
 import { esc, emptyState } from '../ui.js';
 import { data, settings } from '../store.js';
-import { fetchSchedule, weekOfCycle, weekName, semesterStart } from '../schedule.js';
+import { fetchSchedule, weekOfCycle, weekName, semesterStart, studyWeek, noClasses } from '../schedule.js';
 import { go } from '../router.js';
 import { openLink } from '../tg.js';
 import { screen } from './common.js';
@@ -232,8 +232,10 @@ export async function datesScreen() {
   const now = new Date();
   const start = sched ? semesterStart(sched.semestr) : null;
   const week = sched ? weekOfCycle(now, sched.semestr, settings.weekShift) : null;
-  const passed = start
-    ? Math.max(0, Math.floor((now - start) / (7 * 24 * 3600 * 1000)) + 1) : null;
+  // Номер — тот же, что на экране расписания: недели идут с понедельника,
+  // а не с 1 сентября, которое бывает и вторником.
+  const current = sched ? studyWeek(now, sched.semestr) : null;
+  const closed = sched ? noClasses(now, sched.semestr) : '';
 
   slot.innerHTML = `
     ${sched ? `
@@ -243,13 +245,13 @@ export async function datesScreen() {
           Сейчас ${weekName(week)}
         </div>
         <div class="row-subtitle">
-          Идёт ${passed}-я учебная неделя · семестр начался ${esc(human(start))}
+          ${closed ? esc(closed) : `Идёт ${current}-я учебная неделя`} · начало семестра — ${esc(human(start))}
         </div>
       </div>
 
       <div class="kpi-grid" style="margin-top:12px">
         <div class="kpi-tile">
-          <div class="kpi-number">${passed}</div>
+          <div class="kpi-number">${Math.max(0, current - 1)}</div>
           <div class="kpi-label">Недель позади</div>
         </div>
         <div class="kpi-tile">

@@ -7,6 +7,7 @@ const DEFAULTS = {
   group: null,        // выбранная учебная группа
   theme: 'auto',      // auto | light | dark — «авто» повторяет тему Telegram
   weekShift: 0,       // поправка к вычисленной неделе цикла, если разошлась с деканатом
+  weekShiftSem: '',   // для какого семестра поправка: в новом цикл считается заново
   favorites: [],      // id избранных кружков
   seenNews: [],       // id прочитанных новостей
   hideEmptyDays: false,
@@ -27,9 +28,14 @@ export const settings = read();
 // группу, чтобы не заставлять выбирать её второй раз.
 try {
   const fromBot = new URLSearchParams(location.search).get('group');
-  if (fromBot && fromBot !== settings.group) {
-    settings.group = fromBot;
-    localStorage.setItem(KEY, JSON.stringify(settings));
+  // Один раз за открытие: адрес переживает перезагрузку страницы, и группа
+  // из него затирала бы ту, что человек только что выбрал сам.
+  if (fromBot && sessionStorage.getItem('miet-url-group') !== fromBot) {
+    sessionStorage.setItem('miet-url-group', fromBot);
+    if (fromBot !== settings.group) {
+      settings.group = fromBot;
+      localStorage.setItem(KEY, JSON.stringify(settings));
+    }
   }
 } catch { /* приватный режим или странный URL — просто игнорируем */ }
 

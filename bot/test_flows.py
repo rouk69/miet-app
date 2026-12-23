@@ -74,6 +74,7 @@ FIXTURE = {
 
 GROUPS = ["ПИН-31", "ПИН-32", "ПИН-33", "ЭН-24", "МП-11", "Аспирантура 11"]
 
+_real_fetch_groups = api.fetch_groups
 api.fetch_schedule = lambda group, force=False: FIXTURE
 api.cached_schedule = lambda group: FIXTURE
 api.fetch_groups = lambda force=False: GROUPS
@@ -281,7 +282,7 @@ print("\n6б. Недели листаются сдвигом, а не номер
 # «вперёд» показывала не следующий понедельник, а начало цикла — 31 августа
 # вместо 28 сентября. Даты считаем от сегодняшнего дня, чтобы проверка
 # была верна в любой день.
-_mon = api.monday_of(dt.date.today())
+_mon = api.monday_of(api.today())
 _next = api.human_date(_mon + dt.timedelta(weeks=1))
 _prev = api.human_date(_mon - dt.timedelta(weeks=1))
 _far = api.human_date(_mon + dt.timedelta(weeks=5))
@@ -291,7 +292,7 @@ tg.reset(); press("D|-1|1|ПИН-31")
 check("«назад» — прошлый понедельник", _prev in edited_body(), (_prev, edited_body()[:160]))
 tg.reset(); press("D|5|1|ПИН-31")
 check("можно уйти дальше цикла — дата честная", _far in edited_body(), (_far, edited_body()[:160]))
-_cur = api.week_of_cycle(dt.date.today(), FIXTURE["semestr"], 0)
+_cur = api.week_of_cycle(api.today(), FIXTURE["semestr"], 0)
 _old = (_cur + 1) % 4                     # старая кнопка «следующая неделя цикла»
 tg.reset(); press(f"d|{_old}|1|ПИН-31")
 check("старая кнопка не прыгает назад", _next in edited_body(), (_next, edited_body()[:160]))
@@ -745,6 +746,162 @@ check("страница с зеркала, запрос прямо — обыч�
 os.environ.pop("MIRROR_URL", None)
 entry({"failed": ["direct"], "works": "mirror"})
 check("без воркера запасной не включаем", not storage.mirror_on(UID))
+
+
+print("\n21. Время, воскресенье и дни без пар")
+import tempfile as _tf                                             # noqa: E402
+from . import morning as morning_mod                               # noqa: E402
+from . import news_feed as news_mod                                # noqa: E402
+
+_utc = dt.datetime(2026, 12, 23, 22, 30, tzinfo=dt.timezone.utc)
+check("в облаке UTC, а день считается московский",
+      api.msk_now(_utc) == dt.datetime(2026, 12, 24, 1, 30), api.msk_now(_utc))
+
+_real_clock = api.msk_now
+storage.set_group(UID, "ПИН-31")
+storage.set_shift(UID, 0, AUT)
+api.msk_now = lambda utc=None: dt.datetime(2026, 12, 13, 20, 0)   # воскресенье
+tg.reset(); msg("/today")
+check("в воскресенье показан ближайший понедельник, а не прошедший",
+      "14 декабря" in tg.sent[0]["text"], tg.sent[0]["text"][:120])
+tg.reset(); msg("/tomorrow")
+check("и «завтра» с ним сходится", "14 декабря" in tg.sent[0]["text"])
+
+check("обычный день — пары есть", api.no_classes(dt.date(2026, 12, 14), AUT) == "")
+check("новогодние каникулы", "каникулы" in api.no_classes(dt.date(2027, 1, 5), AUT))
+check("31 декабря 2026 — перенесённый выходной",
+      api.no_classes(dt.date(2026, 12, 31), AUT) != "")
+check("осенняя сетка в январе уже не действует",
+      "закончился" in api.no_classes(dt.date(2027, 1, 20), AUT))
+check("весенняя до февраля ещё не действует",
+      "не начался" in api.no_classes(dt.date(2027, 1, 20), SPR))
+check("первая неделя весны — учёба", api.no_classes(dt.date(2027, 2, 8), SPR) == "")
+check("23 февраля — праздник", api.no_classes(dt.date(2027, 2, 23), SPR) != "")
+check("9 мая в воскресенье — выходной и понедельник",
+      api.no_classes(dt.date(2027, 5, 10), SPR) != "")
+check("летом весенняя сетка не действует",
+      "закончился" in api.no_classes(dt.date(2027, 7, 5), SPR))
+check("семестр неизвестен — не выдумываем",
+      api.no_classes(dt.date(2027, 1, 20), "") == "")
+
+api.msk_now = lambda utc=None: dt.datetime(2027, 1, 5, 9, 30)
+tg.reset(); msg("/today")
+check("в каникулы карточка об этом говорит",
+      "каникулы" in tg.sent[0]["text"], tg.sent[0]["text"][:200])
+api.msk_now = _real_clock
+
+_real_msk = morning_mod.msk_now
+morning_mod.msk_now = lambda: dt.datetime(2027, 1, 5, 7, 30)
+check("в каникулы утром не будим", morning_mod.card("ПИН-31", UID) is None)
+morning_mod.msk_now = lambda: dt.datetime(2026, 12, 14, 7, 30)
+check("а в учебный день карточка есть", bool(morning_mod.card("ПИН-31", UID)))
+morning_mod.msk_now = _real_msk
+
+print("\n22. Чужая поломка не задевает остальных")
+tg.reset(); msg("/support")
+check("/support отвечает", len(tg.sent) == 1 and "xxxddsm" in tg.sent[0]["text"], tg.sent)
+
+
+def blocked_by_user(chat_id, *a, **kw):
+    raise ApiTelegramException("sendRichMessage", None, {
+        "error_code": 403, "description": "Forbidden: bot was blocked by the user"})
+
+
+B._rich["direct"] = True
+B.bot.send_rich_message = blocked_by_user
+tg.reset(); msg("/today")
+check("один заблокировал бота — таблицы у других остались", B._rich["direct"] is True)
+
+
+def telegram_down(chat_id, *a, **kw):
+    raise ApiTelegramException("sendRichMessage", None, {
+        "error_code": 502, "description": "Bad Gateway"})
+
+
+B.bot.send_rich_message = telegram_down
+tg.reset(); msg("/today")
+check("Telegram споткнулся — пришла обычная карточка",
+      len(tg.sent) == 1 and "<blockquote>" in tg.sent[0]["text"], tg.sent)
+check("и таблицы из-за этого не отключены", B._rich["direct"] is True)
+B.bot.send_rich_message = tg.send_rich_message
+B._rich["direct"] = False
+B._rich.since["direct"] -= 3600
+check("отказ от таблиц не навсегда", B._rich["direct"] is True)
+
+_real_sched = api.fetch_schedule
+
+
+def site_down(group, force=False):
+    raise RuntimeError("Расписание недоступно (503)")
+
+
+api.fetch_schedule = site_down
+tg.reset()
+try:
+    msg("/week")
+    check("сайт молчит — обработчик не падает", True)
+except Exception as e:                                             # noqa: BLE001
+    check("сайт молчит — обработчик не падает", False, repr(e))
+check("и человеку сказано об этом", len(tg.sent) == 1 and "503" not in tg.sent[0]["text"], tg.sent)
+api.fetch_schedule = _real_sched
+
+storage.set_shift(UID, 2, "Весенний семестр 2025/2026")
+tg.reset(); msg("/week")
+check("прошлогодняя поправка не сдвигает /week",
+      api.week_name(api.week_of_cycle(api.today(), AUT)) in tg.sent[0]["text"],
+      tg.sent[0]["text"][:100])
+
+tries = []
+
+
+def gone(uid, _body):
+    tries.append(uid)
+    raise morning_mod.Gone("bot was blocked by the user")
+
+
+storage.morning_sent(UID, "")
+_real_card = morning_mod.card
+morning_mod.card = lambda *a, **kw: ("<b>x</b>", "x")
+_day = dt.datetime(2026, 12, 14, 7, 30)
+morning_mod.send_all(gone, gone, now=_day)
+morning_mod.send_all(gone, gone, now=_day)
+check("заблокировавшему бота утром пробуем один раз", tries.count(UID) == 1, tries)
+morning_mod.card = _real_card
+analytics.set_blocked(UID, True)
+check("заблокированному из админки утром не пишем",
+      all(r[0] != UID for r in storage.morning_list()))
+analytics.set_blocked(UID, False)
+
+api.CACHE_DIR = _tf.mkdtemp() + os.sep
+api._mem["groups"] = (0, GROUPS)
+
+
+class DeadSession:
+    def get(self, *a, **kw):
+        raise ConnectionError("miet.ru молчит")
+
+
+_real_session, api._session = api._session, DeadSession()
+try:
+    got_groups = _real_fetch_groups()
+except Exception as e:                                             # noqa: BLE001
+    got_groups = repr(e)
+api._session = _real_session
+check("сайт молчит — список групп берётся сохранённый", got_groups == GROUPS, got_groups)
+
+from bs4 import BeautifulSoup as _BS                               # noqa: E402
+_LONG = "Учёные университета представили новую разработку на международной выставке."
+_menu = "<ul><li><a href='/a'>" + "Очень длинный пункт меню про приём и образование в университете" + "</a></li></ul>"
+_page = lambda inner: _BS(f"<div class='content'>{_menu}<div class='news-detail'>{inner}</div></div>",
+                          "html.parser")
+check("текст новости из абзацев", news_mod.text_of(_page(f"<p>{_LONG}</p>")) == _LONG)
+check("и без абзацев, через переносы",
+      news_mod.text_of(_page(f"{_LONG}<br><br>Вторая: {_LONG}"))
+      == _LONG + "\n\nВторая: " + _LONG,
+      news_mod.text_of(_page(f"{_LONG}<br><br>Вторая: {_LONG}")))
+check("меню сайта в текст не попадает",
+      "меню" not in news_mod.text_of(_BS(f"<div class='content'>{_menu}<div>{_LONG}</div></div>",
+                                         "html.parser")))
 
 
 print("\n" + "=" * 58)

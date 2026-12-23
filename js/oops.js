@@ -37,8 +37,12 @@ const keyOf = (message, source, line) =>
  * шумом, в котором своё уже не найти. Считаем своим то, у чего нет
  * источника (inline-код страницы) или источник — наш файл.
  */
-export function isOurs(source) {
+export function isOurs(source, message = '') {
   const s = String(source || '');
+  // «Script error.» без источника браузер пишет про скрипт с ЧУЖОГО адреса
+  // (у нас это telegram-web-app.js). Ни строки, ни стека в ней нет, а в
+  // списке поломок она набрала 245 штук и заслоняла настоящие.
+  if (!s && /^script error\.?$/i.test(String(message).trim())) return false;
   if (!s) return true;
   if (/^(chrome|moz|safari)-extension:/.test(s)) return false;
   return s.includes('/js/') || s.endsWith('.js') || s.startsWith(location.origin);
@@ -72,7 +76,7 @@ export function watchErrors(screenOf = () => '') {
       // у него нет message, зато есть target. Битая обложка новости —
       // не поломка приложения, и в список ей незачем.
       if (!e.message) return;
-      if (!isOurs(e.filename)) return;
+      if (!isOurs(e.filename, e.message)) return;
       send({
         message: e.message,
         source: e.filename || '',

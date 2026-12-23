@@ -202,7 +202,8 @@ def morning_list() -> list:
     return [(r[0], r[1], r[2] or "") for r in conn().execute(
         "SELECT user_id, group_name, morning_at FROM users "
         "WHERE COALESCE(morning_off, 0)=0 AND group_name IS NOT NULL "
-        "AND group_name<>''")]
+        "AND group_name<>'' AND user_id NOT IN "
+        "(SELECT user_id FROM roles WHERE blocked=1)")]
 
 
 def morning_sent(user_id: int, day: str) -> None:

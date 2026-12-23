@@ -310,6 +310,18 @@ export function pendingOf(all) {
     .sort((a, b) => (a.left ?? 9999) - (b.left ?? 9999));
 }
 
+/**
+ * Для главной: сперва то, что впереди, и только потом просроченное, от
+ * свежего к старому. В pendingOf просроченное стоит первым — на экране
+ * со списком это верно, а в трёх строчках главной сентябрьские хвосты
+ * вытесняли контрольную, которая завтра.
+ */
+export function nearestOf(all) {
+  const list = pendingOf(all);
+  const late = t => t.left !== null && t.left < 0;
+  return [...list.filter(t => !late(t)), ...list.filter(late).reverse()];
+}
+
 const doneRow = t => `
   <div class="todo done">
     <div class="todo-main">

@@ -117,6 +117,12 @@ def add_news(external_id: str, title: str, text: str, url: str,
     return cur.rowcount > 0
 
 
+def news_without_text(external_id: str) -> bool:
+    row = conn().execute("SELECT COALESCE(text, '') FROM posts WHERE external_id=?",
+                         (str(external_id),)).fetchone()
+    return bool(row) and not row[0]
+
+
 def update_news(external_id: str, text: str, media: str = "") -> None:
     """
     Дописывает новости текст и обложку.
