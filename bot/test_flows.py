@@ -899,6 +899,17 @@ check("и без абзацев, через переносы",
       news_mod.text_of(_page(f"{_LONG}<br><br>Вторая: {_LONG}"))
       == _LONG + "\n\nВторая: " + _LONG,
       news_mod.text_of(_page(f"{_LONG}<br><br>Вторая: {_LONG}")))
+# Вёрстка miet.ru с декабря 2026, порядок блоков — с живой страницы.
+_live = _BS(f"""<div class="menu"><p>{_LONG} меню</p></div>
+<div class="article"><div class="article__body"><div class="article__body--section">
+<h1>Заголовок новости</h1><figure><img src="/upload/a.jpg"></figure>
+<p>{_LONG}</p><h3>Что сделано</h3><p>Итоги:</p><div>Первое<br>Второе</div>
+<ul><li>Пункт</li></ul><blockquote>Цитата ректора</blockquote><p></p></div>
+<div class="article__body--footer">Поделиться</div></div></div>""", "html.parser")
+check("новая вёрстка miet.ru: весь текст статьи и ничего лишнего",
+      news_mod.text_of(_live).split("\n\n") == [
+          _LONG, "Что сделано", "Итоги:", "Первое", "Второе", "• Пункт", "Цитата ректора"],
+      news_mod.text_of(_live))
 check("меню сайта в текст не попадает",
       "меню" not in news_mod.text_of(_BS(f"<div class='content'>{_menu}<div>{_LONG}</div></div>",
                                          "html.parser")))

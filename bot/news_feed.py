@@ -46,10 +46,12 @@ EVERY = 3 * 60 * 60
 BATCH = 12
 
 # Сколько пустых новостей за заход пробуем дочитать заново.
-REFILL = 6
+REFILL = BATCH
 
 # Блок с телом новости. Порядок важен: первый подходящий и берём.
-BODY_SELECTORS = ".news-detail, .detail-text, .article-content, .content"
+# ARTICLE — вёрстка с декабря 2026: в блоке только статья, без меню.
+ARTICLE = ".article__body--section"
+BODY_SELECTORS = ARTICLE + ", .news-detail, .detail-text, .article-content, .content"
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/128.0 Safari/537.36")
@@ -76,8 +78,9 @@ def _listing() -> list:
 
     # Сначала пробуем разметку списка новостей — в ней заголовок отделён от
     # прочего текста. Если вёрстка переехала, ниже есть запасной путь.
-    for it in s.select(".news-list__item"):
-        a = it.select_one(".news-list__item-title a") or it.select_one("a")
+    for it in s.select(".news-card-large, .news-card-small, .news-list__item"):
+        a = (it.select_one(".news-list__item-title a")
+             or it.select_one('a[href^="/news/"]'))
         if not a:
             continue
         m = NEWS_LINK.match(a.get("href", "").split("?")[0])
@@ -135,16 +138,32 @@ def _body(s):
 
 def text_of(s) -> str:
     """
-    Текст новости: из абзацев, а нет их — из строк блока.
+    Текст новости. В новой вёрстке блок статьи точный — берём его целиком:
+    половина текста там в <div>, подзаголовках и цитатах, а не в <p>.
 
-    Одними <p> обойтись не вышло: у свежих новостей текст стоит прямо в
-    блоке через переносы, и в ленту попадали голые заголовки. Во втором
-    случае вокруг может лежать меню, поэтому ссылки, списки и служебные
-    блоки не читаем, а короткие строки отбрасываем.
+    В старых и незнакомых блоках рядом может лежать меню, поэтому там
+    читаем абзацы, а нет их — строки, без списков и коротких обрывков.
     """
     body = _body(s)
     if body is None:
         return ""
+    if s.select_one(ARTICLE) is body:
+        body = BeautifulSoup(str(body), "html.parser")
+        for junk in body.select("script, style, form, button, figure, h1"):
+            junk.decompose()
+        for li in body.find_all("li"):
+            li.insert(0, "• ")
+        for br in body.find_all("br"):
+            br.replace_with("\u2028")
+        for block in body.find_all(["p", "div", "li", "tr", "blockquote",
+                                    "h2", "h3", "h4", "h5"]):
+            block.insert_before("\u2028")
+            block.insert_after("\u2028")
+        # Перенос строки внутри абзаца на странице ничего не значит,
+        # поэтому свои границы помечаем другим знаком.
+        lines = map(_clean, body.get_text().split("\u2028"))
+        return "\n\n".join(dict.fromkeys(
+            t for t in lines if len(t) > 1 and t.lower() != "все фото"))[:3500]
     paras = [t for t in (_clean(p.get_text()) for p in body.find_all("p"))
              if len(t) > 40]
     if not paras:
